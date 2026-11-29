@@ -132,6 +132,7 @@ void vcf_entry::set_indv_GENOTYPE_and_PHASE(unsigned int indv, const string &in)
 	}
 
 	parsed_GT[indv] = true;
+	GT_flags_written = true;
 }
 
 void vcf_entry::set_indv_GENOTYPE_and_PHASE(unsigned int indv, const pair<int, int> &genotype, char phase)
@@ -141,6 +142,7 @@ void vcf_entry::set_indv_GENOTYPE_and_PHASE(unsigned int indv, const pair<int, i
 	set_indv_GENOTYPE_ids(indv, genotype);
 	set_indv_PHASE(indv, phase);
 	parsed_GT[indv] = true;
+	GT_flags_written = true;
 }
 
 void vcf_entry::set_indv_GENOTYPE_and_PHASE(unsigned int indv, const pair<string, string> &genotype, char phase)
@@ -150,6 +152,7 @@ void vcf_entry::set_indv_GENOTYPE_and_PHASE(unsigned int indv, const pair<string
 	set_indv_GENOTYPE_alleles(indv, genotype);
 	set_indv_PHASE(indv, phase);
 	parsed_GT[indv] = true;
+	GT_flags_written = true;
 }
 
 void vcf_entry::set_indv_GENOTYPE_alleles(unsigned int indv, const pair<string, string> &in)
@@ -167,6 +170,7 @@ void vcf_entry::set_indv_GENOTYPE_alleles(unsigned int indv, const pair<string, 
 
 	GENOTYPE[indv] = a;
 	parsed_GT[indv] = true;
+	GT_flags_written = true;
 }
 
 void vcf_entry::set_indv_GENOTYPE_alleles(unsigned int indv, char a1, char a2)
@@ -184,6 +188,7 @@ void vcf_entry::set_indv_GENOTYPE_alleles(unsigned int indv, char a1, char a2)
 
 	GENOTYPE[indv] = a;
 	parsed_GT[indv] = true;
+	GT_flags_written = true;
 }
 
 void vcf_entry::set_indv_GENOTYPE_ids(unsigned int indv, const pair<int, int> &in)
@@ -200,6 +205,7 @@ void vcf_entry::set_indv_PHASE(unsigned int indv, char in)
 
 	PHASE[indv] = in;
 	parsed_GT[indv] = true;
+	GT_flags_written = true;
 }
 
 void vcf_entry::set_indv_GQUALITY(unsigned int indv, double in)

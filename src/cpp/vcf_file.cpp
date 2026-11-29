@@ -1,3 +1,8 @@
+#include "bgzf_parallel.h"
+#include "bgzf_input.h"
+#include <algorithm>
+#include <cerrno>
+#include <unistd.h>
 /*
  * vcf_file.cpp
  *
@@ -7,8 +12,28 @@
 
 #include "vcf_file.h"
 
+
+namespace
+{
+bool separate_output(const std::string &input, const std::string &output, bool output_stream)
+{
+    struct stat source, destination;
+    if (stat(input.c_str(), &source) != 0 || !S_ISREG(source.st_mode)) return false;
+    if (output_stream)
+    {
+        if (fstat(STDOUT_FILENO, &destination) != 0) return false;
+    }
+    else
+    {
+        if (stat(output.c_str(), &destination) != 0) return errno == ENOENT;
+    }
+    return source.st_dev != destination.st_dev || source.st_ino != destination.st_ino;
+}
+}
+
 vcf_file::vcf_file(const parameters &p, bool diff)
 {
+	parallel_input = NULL;
 	if (!diff)
 	{
 		filename = p.vcf_filename;
@@ -119,6 +144,11 @@ void vcf_file::print(const parameters &params)
 void vcf_file::print_bcf(const parameters &params)
 {
 	LOG.printLOG("Outputting BCF file...\n");
+
+	// Input and compression workers share the requested CPU budget.
+	const int output_threads = params.bcf_threads -
+		enable_parallel_input(params.bcf_threads, params.output_prefix + ".recode.bcf", params.stream_out);
+
 	BGZF * out;
 	if(!params.stream_out)
 	{
@@ -127,6 +157,9 @@ void vcf_file::print_bcf(const parameters &params)
 	}
 	else
 		out = bgzf_dopen(1, "w");
+
+	if (output_threads > 1 && bgzf_set_threads(out, output_threads) != 0)
+		LOG.error("Could not start requested BCF compression workers.", 12);
 
 	string header_str;
 	uint32_t len_text = 0;
@@ -184,7 +217,7 @@ void vcf_file::print_bcf(const parameters &params)
 	bgzf_write(out, (char *)&header[0], len_text );
 
 	vector<char> variant_line;
-	entry * e = new vcf_entry(meta_data, include_indv);
+	vcf_entry *e = new vcf_entry(meta_data, include_indv);
 	while(!eof())
 	{
 		get_entry(variant_line);
@@ -194,8 +227,11 @@ void vcf_file::print_bcf(const parameters &params)
 			continue;
 		N_kept_entries++;
 		e->parse_basic_entry(true, true, true);
-		e->parse_full_entry(true);
-		e->parse_genotype_entries(true,true,true,true);
+		// Canonical GT-only rows can provide their BCF bytes and ploidy
+		// directly. Unsupported spellings retain the general parser, including
+		// its diagnostics and any fields needed by the normal encoding path.
+		if (!e->prepare_GT_only_BCF())
+			e->parse_genotype_entries(true,true,true,true);
 		e->print_bcf(out, params.recode_INFO_to_keep, params.recode_all_INFO);
 	}
 	delete e;
@@ -257,6 +293,8 @@ void vcf_file::open_gz()
 
 void vcf_file::close()
 {
+	delete parallel_input;
+	parallel_input = NULL;
 	if (compressed)
 	{
 		gzclose(gzfile_in);
@@ -270,7 +308,7 @@ bool vcf_file::eof()
 	if (!compressed)
 		out = file_in->eof();
 	else
-		out = gzeof(gzfile_in);	// Returns 1 when EOF has previously been detected reading the given input stream, otherwise zero.
+		out = parallel_input ? parallel_input->eof() : gzeof(gzfile_in);	// Returns 1 when EOF has previously been detected reading the given input stream, otherwise zero.
 	return out;
 }
 
@@ -299,7 +337,7 @@ void vcf_file::read_line(string &out)
 		bool again = true;
 		while (again == true)
 		{
-			tmp = gzgets(gzfile_in, gz_readbuffer, gzMAX_LINE_LEN);
+			tmp = read_gz_chunk();
 			if (tmp == NULL)
 				return;
 
@@ -313,9 +351,63 @@ void vcf_file::read_line(string &out)
 
 void vcf_file::read_line(vector<char> &out)
 {
+	if (parallel_input)
+	{
+		const z_off_t start = parallel_input->tell();
+		const int saved_errno = errno;
+		if (parallel_input->read_line(out, gzMAX_LINE_LEN))
+		{
+			errno = saved_errno;
+			return;
+		}
+		// The direct row was not published. Replay all bytes through the same
+		// original gzip stream for long rows, embedded NULs or input failures.
+		delete parallel_input;
+		parallel_input = NULL;
+		errno = saved_errno;
+		gzseek(gzfile_in, start, SEEK_SET);
+	}
+
 	static string tmp;
 	tmp="";
 	out.resize(0);
 	read_line(tmp);
 	out.assign(tmp.begin(), tmp.end());
+}
+
+char *vcf_file::read_gz_chunk()
+{
+	if (!parallel_input) return gzgets(gzfile_in, gz_readbuffer, gzMAX_LINE_LEN);
+	const z_off_t start = parallel_input->tell();
+	const int saved_errno = errno;
+	char *result = NULL;
+	if (parallel_input->gets(gz_readbuffer, gzMAX_LINE_LEN, result))
+	{
+		errno = saved_errno;
+		return result;
+	}
+	// Replay the entire unpublished read using the original gzip stream. Its
+	// buffered bytes and concatenation behavior must not be replaced by opening
+	// a new gzip reader at the member where speculative reading stopped.
+	delete parallel_input;
+	parallel_input = NULL;
+	errno = saved_errno;
+	gzseek(gzfile_in, start, SEEK_SET);
+	return gzgets(gzfile_in, gz_readbuffer, gzMAX_LINE_LEN);
+}
+
+int vcf_file::enable_parallel_input(int thread_budget, const string &output_path, bool output_stream)
+{
+	if (!compressed || stream || thread_budget < 8 || parallel_input) return 0;
+	const int saved_errno = errno;
+	int error = Z_OK, reserved = 0;
+	gzerror(gzfile_in, &error);
+	if (error == Z_OK && !gzeof(gzfile_in) && separate_output(filename, output_path, output_stream))
+	{
+		const int readers = std::min(7, thread_budget/2-1);
+		parallel_input = parallel_bgzf_input::open_validated(filename, gztell(gzfile_in), readers, thread_budget-1);
+		if (parallel_input) reserved = readers;
+	}
+	errno = saved_errno;
+	return reserved;
 }

@@ -54,6 +54,9 @@ using namespace std;
 // LD temporary alleles fit in a byte, plus -1 for missing data.
 typedef pair<short, short> ld_genotype;
 
+struct hwe_record_result;
+struct depth_record_result;
+
 class variant_file
 {
 public:
@@ -169,6 +172,23 @@ public:
 
 	void get_contigs(const std::string &contigs_file, vector<string> &contig_vector);
 	virtual ~variant_file();
+
+protected:
+	void for_each_depth_record(entry *, int thread_budget, int input_workers,
+		const std::function<void(const depth_record_result *)> &);
+	typedef std::function<void(const char *, size_t, hwe_record_result &)> counted_processor;
+	typedef std::function<bool(const char *, size_t, const hwe_record_result &)> counted_committer;
+	// Workers may prepare complete output only after a pure success proof.
+	// All publication, fallback parsing and diagnostics remain ordered.
+	void for_each_counted_record(const parameters &params, entry *e, int input_workers,
+		const std::function<void(const vector<char> &, const hwe_record_result *)> &process,
+		const vector<vector<unsigned int> > *populations = NULL,
+		const counted_processor &prepare = counted_processor(),
+		const counted_committer &publish = counted_committer(), bool prepared_only = false);
+	bool try_get_counted_alleles(entry *e, bool all_genotypes,
+		const hwe_record_result *precomputed, vector<int> &counts, unsigned int &non_missing);
+	// Optional input workers consume part of an output tool's total CPU budget.
+	virtual int enable_parallel_input(int, const string &, bool) { return 0; }
 };
 
 #endif /* VARIANT_FILE_H_ */

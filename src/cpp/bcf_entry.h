@@ -30,6 +30,7 @@ public:
 	void parse_full_entry(bool parse_FORMAT=true);
 	void parse_genotype_entry(unsigned int indv, bool GT=false, bool GQ=false, bool DP=false, bool FT=false);
 	void parse_genotype_entries(bool GT=false, bool GQ=false, bool DP=false, bool FT=false);
+	void parse_kept_genotype_entries(bool GT=false, bool GQ=false, bool DP=false, bool FT=false);
 
 	void set_ALT(const int n_allele);
 	void set_ALT(const string &in);
@@ -61,6 +62,7 @@ public:
 	void print_bcf(BGZF* out, const set<string> &INFO_to_keep, bool keep_all_INFO=false);
 
 private:
+	bool try_parse_simple_GT_batch(bool kept_only);
 	vector<int> FILTER_str;
 	unsigned int INFO_pos, FILTER_pos, ALT_pos, FORMAT_pos;
 };

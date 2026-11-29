@@ -162,8 +162,7 @@ sub parse_format
 sub copy_array
 {
     my ($arr) = @_;
-    my @out;
-    return @$arr;
+    return defined($arr) ? @$arr : ();
 }
 
 sub get_columns
@@ -226,6 +225,7 @@ sub read_data
     my ($previous_format, %format_indexes);
     # The hash opts will be filled with the keys 'before','repeat','after' with formatting information
     parse_format($opts);
+    my $simple_repeat = simple_genotype_repeat($$opts{repeat}); my $packed_query = packed_query_layout($vcf,$opts,$simple_repeat,\@sample_idxs);
     NuOrderedWorkers::run(
         workers=>$$opts{workers} || 1,
         next=>NuOrderedWorkers::line_batches(sub { $vcf->next_line() }, $$opts{worker_batch_bytes} || 4194304),
@@ -234,11 +234,11 @@ sub read_data
         for my $item (@$batch) {
         my $line = NuOrderedWorkers::take_prepared_value($item);
         next unless defined $line;
-        my $x = $vcf->next_data_array($line);
+        my $packed_tail; my $x = packed_query_columns($vcf,$line,$packed_query,\$packed_tail);
 
         my $rendered = "";
         # Fill everything what comes before the repeat []
-        if ( $$opts{before} )
+        if ( $$opts{before}{format} )
         {
             my (@out) = @{$$opts{before}{format}};
             while (my ($fieldname,$idx) = each %{$$opts{before}{idx}})
@@ -255,7 +255,9 @@ sub read_data
         }
 
         # Fill the repeaty stuff (the sample columns)
-        if ( $$opts{repeat} )
+        my $simple = defined($packed_tail) ? render_packed_query_tail($simple_repeat,$x,$packed_tail) : render_simple_genotypes($simple_repeat,$x,\@sample_idxs);
+        if ( defined $simple ) { $rendered .= $simple; }
+        elsif ( $$opts{repeat}{format} )
         {
             # Equal complete sample fields share a rendering template. Sample
             # names are inserted only when emitting, so the template is reusable.
@@ -377,7 +379,7 @@ sub read_data
         }
 
         # Fill everything what comes after the repeat ([])
-        if ( $$opts{after} )
+        if ( $$opts{after}{format} )
         {
             my (@out) = @{$$opts{after}{format}};
             while (my ($fieldname,$idx) = each %{$$opts{after}{idx}})
@@ -396,6 +398,47 @@ sub read_data
         }
         return;
     });
+}
+
+# A repeat containing just GT/GTR and literal text can render canonical GT-only
+# SNP records as one string. This avoids one template allocation per sample.
+# All other formats and unusual genotypes use the general renderer unchanged.
+sub simple_genotype_repeat
+{
+    my ($repeat) = @_;
+    return undef unless $$repeat{idx} && keys(%{$$repeat{idx}})==1;
+    my ($field) = keys %{$$repeat{idx}};
+    return undef unless $field eq 'GT' || $field eq 'GTR';
+    my $slot = $$repeat{idx}{$field};
+    my $format = $$repeat{format};
+    return {field=>$field, before=>join('',@$format[0..$slot-1]),
+        after=>join('',@$format[$slot+1..$#$format])};
+}
+
+sub render_simple_genotypes
+{
+    my ($repeat,$items,$sample_idxs) = @_;
+    return undef unless $repeat && defined($$items[8]) && $$items[8] eq 'GT' && @$sample_idxs;
+    return undef if grep { $_>$#$items } @$sample_idxs;
+    my $tail = join("\t",@$items[@$sample_idxs]);
+    # Bound the regex work stack to 64 genotypes, even for very large cohorts.
+    # Each match consumes complete sample fields; a TAB must lead to another GT.
+    return undef if $tail eq '';
+    pos($tail) = 0;
+    while (pos($tail)<length($tail))
+    {
+        return undef unless $tail =~ /\G[01.](?:[|\/][01.])?(?:\t[01.](?:[|\/][01.])?){0,63}(?:\t(?=[01.])|\z)/gc;
+    }
+    if ( $$repeat{field} eq 'GT' )
+    {
+        my ($ref,$alt) = @$items[3,4];
+        return undef unless $ref =~ /\A[ACGTNacgtn]\z/ && $alt =~ /\A[ACGTNacgtn]\z/;
+        $tail =~ s/0/$ref/g;
+        $tail =~ s/1/$alt/g;
+    }
+    my $separator = $$repeat{after}.$$repeat{before};
+    $tail =~ s/\t/$separator/g;
+    return $$repeat{before}.$tail.$$repeat{after};
 }
 
 
@@ -539,4 +582,88 @@ sub reset_format_indexes
         %$indexes = ();
         $$previous = $format;
     }
+}
+
+
+# When all samples are requested in file order, the simple GT/GTR renderer can
+# retain their fields as one bounded string. Metadata and general query formats
+# still use the existing array API, including version-specific allele handling.
+sub packed_query_layout
+{
+    my ($vcf,$opts,$repeat,$sample_idxs) = @_;
+    return undef unless $repeat && ($vcf->{version} || '') =~ /\A4\.[012]\z/;
+    my $reader = $vcf->can('next_data_array');
+    return undef unless $reader && ($reader == \&Vcf::next_data_array
+        || $reader == \&Vcf4_1::next_data_array);
+    my $count = @{$vcf->{columns}} - 9;
+    return undef unless $count > 0 && $count <= 16384 && @$sample_idxs == $count;
+    for (my $i=0; $i<$count; ++$i) { return undef unless $$sample_idxs[$i] == $i+9; }
+    for my $section ($$opts{before},$$opts{after})
+    {
+        for my $field (keys %{$$section{idx} || {}})
+        {
+            return undef if exists($vcf->{has_column}{$field}) && $vcf->{has_column}{$field} > 9;
+        }
+    }
+    return $count;
+}
+
+sub packed_query_columns
+{
+    my ($vcf,$line,$count,$tail_out) = @_;
+    if ($count && $line && !ref($line) && !utf8::is_utf8($line)
+        && defined($/) && !ref($/) && $/ eq "\n" && length($line) <= 1048576)
+    {
+        my @parts = split(/\t/,$line,10);
+        if (@parts == 10 && $parts[8] eq 'GT'
+            && $parts[3] =~ /\A[ACGTN]\z/ && $parts[4] =~ /\A[ACGTN]\z/)
+        {
+            my $tail = pop @parts;
+            chomp($tail);
+            if (length($tail) <= 65535 && 1 + ($tail =~ tr/\t/\t/) == $count)
+            {
+                my $valid = length($tail) != 0;
+                pos($tail) = 0;
+                while ($valid && pos($tail) < length($tail))
+                {
+                    $valid = $tail =~ /\G[01.](?:[|\/][01.])?(?:\t[01.](?:[|\/][01.])?){0,63}(?:\t(?=[01.])|\z)/gc;
+                }
+                if ($valid)
+                {
+                    $$tail_out = $tail;
+                    return \@parts;
+                }
+            }
+        }
+    }
+    # A genuine Perl tail-call preserves the original parser's diagnostic
+    # frames and arguments for unsupported or malformed input.
+    my $reader = $vcf->can('next_data_array');
+    @_ = ($vcf,$line);
+    goto &$reader;
+}
+
+sub render_packed_query_tail
+{
+    my ($repeat,$items,$tail) = @_;
+    if ($$repeat{field} eq 'GT')
+    {
+        my ($ref,$alt) = @$items[3,4];
+        # The packed-path guard restricts both alleles to these five bytes.
+        # Transliteration stays in Perl's byte loop instead of evaluating a
+        # replacement expression once for every allele in a wide cohort.
+        if    ($ref eq 'A') { $tail =~ tr/0/A/; }
+        elsif ($ref eq 'C') { $tail =~ tr/0/C/; }
+        elsif ($ref eq 'G') { $tail =~ tr/0/G/; }
+        elsif ($ref eq 'T') { $tail =~ tr/0/T/; }
+        else               { $tail =~ tr/0/N/; }
+        if    ($alt eq 'A') { $tail =~ tr/1/A/; }
+        elsif ($alt eq 'C') { $tail =~ tr/1/C/; }
+        elsif ($alt eq 'G') { $tail =~ tr/1/G/; }
+        elsif ($alt eq 'T') { $tail =~ tr/1/T/; }
+        else               { $tail =~ tr/1/N/; }
+    }
+    my $separator = $$repeat{after}.$$repeat{before};
+    $tail =~ s/\t/$separator/g unless $separator eq "\t";
+    return $$repeat{before}.$tail.$$repeat{after};
 }

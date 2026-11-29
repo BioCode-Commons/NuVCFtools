@@ -8,6 +8,119 @@
 #include "variant_file.h"
 #include "ld_chisq.h"
 #include "relatedness_block.h"
+#include "hwe_parallel.h"
+#include "depth_parallel.h"
+#include "stats_record.h"
+#include "vcf_entry.h"
+#include <typeinfo>
+#include <memory>
+#include <cfloat>
+
+namespace
+{
+
+void count_population_genotypes(const char *samples, const vector<vector<unsigned int> > &populations,
+	vector<unsigned int> &counts)
+{
+	counts.assign(3*populations.size(), 0);
+	for (size_t population=0; population<populations.size(); ++population)
+	{
+		const vector<unsigned int> &members = populations[population];
+		unsigned int hom_reference=0, heterozygous=0, hom_alternate=0;
+		for (size_t i=0; i<members.size(); ++i)
+		{
+			const char *gt = samples+static_cast<size_t>(members[i])*4;
+			hom_reference += (gt[0]=='0') & (gt[2]=='0');
+			hom_alternate += (gt[0]=='1') & (gt[2]=='1');
+			heterozygous += (gt[0]!='.') & (gt[2]!='.') & (gt[0]!=gt[2]);
+		}
+		counts[3*population] = hom_reference;
+		counts[3*population+1] = heterozygous;
+		counts[3*population+2] = hom_alternate;
+	}
+}
+
+
+bool can_count_unfiltered_genotypes(const parameters &params, const entry &e)
+{
+	return typeid(e) == typeid(vcf_entry) &&
+		e.include_indv.size() == e.N_indv &&
+		params.min_genotype_quality <= 0 && params.min_genotype_depth <= 0 &&
+		params.max_genotype_depth == numeric_limits<int>::max() &&
+		params.geno_filter_flags_to_exclude.empty() && !params.remove_all_filtered_genotypes;
+}
+
+bool can_count_all_genotypes(const parameters &params, const entry &e)
+{
+	return can_count_unfiltered_genotypes(params, e) &&
+		find(e.include_indv.begin(), e.include_indv.end(), false) == e.include_indv.end();
+}
+}
+
+void variant_file::for_each_counted_record(const parameters &params, entry *e, int input_workers,
+	const std::function<void(const vector<char> &, const hwe_record_result *)> &process,
+	const vector<vector<unsigned int> > *populations,
+	const counted_processor &prepare, const counted_committer &publish, bool prepared_only)
+{
+	std::unique_ptr<hwe_parallel> parallel;
+	vector<char> row, committed_row;
+	const hwe_raw_probe probe = params.stats_threads > 1 ? e->get_hwe_raw_probe() : NULL;
+	const int count_workers = params.stats_threads-1-input_workers;
+	if (probe && (prepared_only || (populations ? can_count_unfiltered_genotypes(params, *e)
+		: can_count_all_genotypes(params, *e))) && count_workers > 0 &&
+		(!populations || (!populations->empty() && populations->size() <= 128)))
+	{
+		const unsigned int samples = e->N_indv;
+		auto work = [probe, samples, populations, prepare, prepared_only](const char *bytes, size_t size, hwe_record_result &record)
+		{
+			record.output_valid = false;
+			record.counts_valid = !prepared_only && probe(bytes, size, samples, record.counts);
+			record.statistics_valid = false;
+			if (record.counts_valid && populations)
+				count_population_genotypes(bytes+record.counts.samples_offset, *populations, record.population_counts);
+			if (prepare) prepare(bytes, size, record);
+		};
+		auto commit = [&](const char *bytes, size_t size, const hwe_record_result &record)
+		{
+			if (publish && publish(bytes, size, record)) return;
+			committed_row.assign(bytes, bytes+size);
+			process(committed_row, &record);
+		};
+		// Reuse the bounded raw-count queue used by HWE. Its optional HWE
+		// numeric fields are unused; at most 2*threads MiB of rows are queued.
+		try { parallel.reset(new hwe_parallel(count_workers, 2*params.stats_threads, work, commit)); }
+		catch (const std::exception &) { /* Keep serial execution if setup fails. */ }
+	}
+	while (!eof())
+	{
+		get_entry(row);
+		if (parallel && parallel->append(row)) continue;
+		if (parallel) parallel->flush();
+		process(row, NULL);
+	}
+	if (parallel) parallel->flush();
+}
+
+bool variant_file::try_get_counted_alleles(entry *e, bool all_genotypes,
+	const hwe_record_result *precomputed, vector<int> &counts, unsigned int &non_missing)
+{
+	if (e->get_N_alleles() != 2) return false;
+	if (precomputed && precomputed->counts_valid &&
+		e->adopt_hwe_raw_counts(precomputed->counts, all_genotypes, true))
+	{
+		counts.assign(2, 0);
+		counts[0] = precomputed->counts.reference;
+		counts[1] = precomputed->counts.alternate;
+		non_missing = counts[0]+counts[1];
+		return true;
+	}
+	unsigned int hom_reference, heterozygous, hom_alternate;
+	return all_genotypes
+		? e->try_get_raw_biallelic_diploid_counts_all_samples(
+			counts, non_missing, hom_reference, heterozygous, hom_alternate, true)
+		: e->try_get_raw_biallelic_diploid_counts(
+			counts, non_missing, hom_reference, heterozygous, hom_alternate);
+}
 
 void variant_file::output_frequency(const parameters &params, bool output_counts)
 {
@@ -19,6 +132,8 @@ void variant_file::output_frequency(const parameters &params, bool output_counts
 	string output_file = params.output_prefix + ".frq";
 	if (output_counts)
 		output_file += ".count";
+	const int input_workers = params.stats_threads > 1
+		? enable_parallel_input(params.stats_threads, output_file, params.stream_out) : 0;
 
 	streambuf * buf;
 	ofstream temp_out;
@@ -52,25 +167,48 @@ void variant_file::output_frequency(const parameters &params, bool output_counts
 	vector<int> allele_counts;
 	unsigned int N_non_missing_chr;
 	unsigned int N_alleles;
-	vector<char> variant_line;
 	entry *e = get_entry_object();
+	const bool all_genotypes = can_count_all_genotypes(params, *e);
 	unsigned int aa_idx = 0;
 
-	while(!eof())
+	stats_pending_entry pending(e);
+	const bool format_in_workers = all_genotypes && unfiltered_stats_records(params);
+	const std::ios_base::fmtflags output_flags = out.flags();
+	const std::streamsize output_precision = out.precision();
+	const std::locale output_locale = out.getloc();
+	auto prepare = [&](const char *bytes, size_t size, hwe_record_result &record)
 	{
-		get_entry(variant_line);
-		e->reset(variant_line);
+		if (format_in_workers)
+			format_stats_record(bytes, size, record, output_counts ? stats_output_kind::counts : stats_output_kind::frequency, params.suppress_allele_output,
+				output_flags, output_precision, output_locale);
+	};
+	auto publish = [&](const char *bytes, size_t size, const hwe_record_result &record)
+	{
+		if (!record.output_valid) return false;
+		++N_entries;
+		++N_kept_entries;
+		publish_frequency_record(out, record.output_text);
+		pending.remember(bytes, size, record);
+		return true;
+	};
+
+	auto process_row = [&](const vector<char> &row, const hwe_record_result *precomputed)
+	{
+		pending.restore();
+		e->reset(row);
 		N_entries += e->apply_filters(params);
 
 		if(!e->passed_filters)
-			continue;
+			return;
 		N_kept_entries++;
 
 		if (params.derived)
 			e->parse_basic_entry(true, false, true);
 		else
 			e->parse_basic_entry(true);
-		e->parse_genotype_entries(true);
+		const bool counted = try_get_counted_alleles(
+			e, all_genotypes, precomputed, allele_counts, N_non_missing_chr);
+		if (!counted) e->parse_genotype_entries(true);
 		N_alleles = e->get_N_alleles();
 
 		if (params.derived)
@@ -81,7 +219,7 @@ void variant_file::output_frequency(const parameters &params, bool output_counts
 			if ((AA == "?") || (AA == "."))
 			{
 				LOG.one_off_warning("\tWarning: Cannot output derived allele frequencies without Ancestral Alleles (AA)");
-				continue;
+				return;
 			}
 			else
 			{
@@ -97,12 +235,12 @@ void variant_file::output_frequency(const parameters &params, bool output_counts
 				if (found == false)
 				{
 					LOG.one_off_warning("\tWarning: Ancestral allele does not match any SNP allele.");
-					continue;
+					return;
 				}
 			}
 		}
 
-		e->get_allele_counts(allele_counts, N_non_missing_chr);
+		if (!counted) e->get_allele_counts(allele_counts, N_non_missing_chr);
 
 		out << e->get_CHROM() << "\t" << e->get_POS() << "\t" << N_alleles << "\t" << N_non_missing_chr;
 		if (output_counts)
@@ -160,7 +298,8 @@ void variant_file::output_frequency(const parameters &params, bool output_counts
 				out << "\n";
 			}
 		}
-	}
+	};
+	for_each_counted_record(params, e, input_workers, process_row, NULL, prepare, publish);
 	delete e;
 }
 
@@ -289,6 +428,8 @@ void variant_file::output_hwe(const parameters &params)
 	LOG.printLOG("Outputting HWE statistics (but only for biallelic loci)\n");
 
 	string output_file = params.output_prefix + ".hwe";
+	const int reserved_input_workers = params.hwe_threads > 1
+		? enable_parallel_input(params.hwe_threads, output_file, params.stream_out) : 0;
 	streambuf * buf;
 	ofstream temp_out;
 	if (!params.stream_out)
@@ -327,44 +468,87 @@ void variant_file::output_hwe(const parameters &params)
 	unsigned int N_non_missing_chr;
 	vector<char> variant_line;
 	entry *e = get_entry_object();
+	// Derived entries may directly change protected GT flags. Certify only
+	// the stock entry created by the CLI factory; all others keep the scan.
+	const bool gt_state_owned = typeid(*e) == typeid(vcf_entry);
+	// This output owns the entry and does not change its sample mask. reset()
+	// includes every genotype; only the three filters below can exclude one.
+	// Keep the per-row parsed-GT check because site filters may decode GT.
+	const bool all_genotypes_included = e->include_indv.size() == e->N_indv &&
+		find(e->include_indv.begin(), e->include_indv.end(), false) == e->include_indv.end() &&
+		params.min_genotype_quality <= 0 &&
+		params.min_genotype_depth <= 0 && params.max_genotype_depth == numeric_limits<int>::max() &&
+		params.geno_filter_flags_to_exclude.empty() && !params.remove_all_filtered_genotypes;
 
-	while(!eof())
+	auto process_row = [&](const vector<char> &row, const hwe_record_result *precomputed)
 	{
-		get_entry(variant_line);
-		e->reset(variant_line);
+		e->reset(row);
 		N_entries += e->apply_filters(params);
 
 		if(!e->passed_filters)
-			continue;
+			return;
 		N_kept_entries++;
 
 		e->parse_basic_entry(true);
 		if (e->get_N_alleles() != 2)
 		{
 			LOG.one_off_warning("\tHWE: Only using biallelic SNPs.");
-			continue;	// Isn't biallelic
+			return;	// Isn't biallelic
 		}
 
-		e->parse_genotype_entries(true);
-		if (e->is_diploid() == false)
+		const bool adopted = precomputed && precomputed->counts_valid &&
+			e->adopt_hwe_raw_counts(precomputed->counts, all_genotypes_included, gt_state_owned);
+		bool counted = adopted;
+		if (adopted)
 		{
-			LOG.one_off_warning("\tHWE: Only using fully diploid SNPs.");
-			continue;	// Isn't diploid
+			const hwe_raw_counts &counts = precomputed->counts;
+			allele_counts.assign(2, 0);
+			allele_counts[0] = counts.reference; allele_counts[1] = counts.alternate;
+			N_non_missing_chr = counts.reference + counts.alternate;
+			b11 = counts.hom_reference; b12 = counts.heterozygous; b22 = counts.hom_alternate;
 		}
+		else
+			counted = all_genotypes_included
+				? e->try_get_raw_biallelic_diploid_counts_all_samples(allele_counts, N_non_missing_chr, b11, b12, b22, gt_state_owned)
+				: e->try_get_raw_biallelic_diploid_counts(allele_counts, N_non_missing_chr, b11, b12, b22);
+		if (!counted)
+		{
+			e->parse_genotype_entries(true);
+			counted = e->try_get_biallelic_diploid_counts(allele_counts, N_non_missing_chr, b11, b12, b22);
+		}
+		if (!counted)
+		{
+			if (e->is_diploid() == false)
+			{
+				LOG.one_off_warning("\tHWE: Only using fully diploid SNPs.");
+				return;	// Isn't diploid
+			}
+			e->get_allele_counts(allele_counts, N_non_missing_chr);
+		}
+		if (adopted && precomputed->statistics_valid)
+		{
+			const hwe_numeric_result &statistics = precomputed->statistics;
+			exp_11 = statistics.expected_reference;
+			exp_12 = statistics.expected_heterozygous;
+			exp_22 = statistics.expected_alternate;
+			chisq = statistics.chisq;
+			p_hwe = statistics.p_hwe; p_lo = statistics.p_low; p_hi = statistics.p_high;
+		}
+		else
+		{
+			freq = allele_counts[0] / (double)N_non_missing_chr;
+			if (!counted) e->get_genotype_counts(b11, b12, b22);
+			tot = b11 + b12 + b22;
+			exp_11 = freq * freq * tot;
+			exp_12 = 2.0 * freq * (1.0-freq) * tot;
+			exp_22 = (1.0-freq) * (1.0-freq) * tot;
 
-		e->get_allele_counts(allele_counts, N_non_missing_chr);
-		freq = allele_counts[0] / (double)N_non_missing_chr;
-		e->get_genotype_counts(b11, b12, b22);
-		tot = b11 + b12 + b22;
-		exp_11 = freq * freq * tot;
-		exp_12 = 2.0 * freq * (1.0-freq) * tot;
-		exp_22 = (1.0-freq) * (1.0-freq) * tot;
+			chisq = ( (b11-exp_11)*(b11-exp_11) ) / exp_11
+					+ ( (b12-exp_12)*(b12-exp_12) ) / exp_12
+					+ ( (b22-exp_22)*(b22-exp_22) ) / exp_22;
 
-		chisq = ( (b11-exp_11)*(b11-exp_11) ) / exp_11
-				+ ( (b12-exp_12)*(b12-exp_12) ) / exp_12
-				+ ( (b22-exp_22)*(b22-exp_22) ) / exp_22;
-
-		entry::SNPHWE(b12, b11, b22, p_hwe, p_lo, p_hi);
+			entry::SNPHWE(b12, b11, b22, p_hwe, p_lo, p_hi);
+		}
 		out << e->get_CHROM() << "\t" << e->get_POS();
 		out << "\t" << b11 << "/" << b12 << "/" << b22;
 		out.precision(2);
@@ -372,7 +556,62 @@ void variant_file::output_hwe(const parameters &params)
 		out.precision(precision);
 		out << scientific;
 		out << "\t" << chisq << "\t" << p_hwe << "\t" << p_lo << "\t" << p_hi << endl;
+	};
+
+	std::unique_ptr<hwe_parallel> parallel;
+	vector<char> committed_line;
+	const hwe_raw_probe probe = params.hwe_threads > 1 ? e->get_hwe_raw_probe() : NULL;
+	const int count_workers = params.hwe_threads-1-reserved_input_workers;
+	// N<=46340 keeps the existing int midpoint numerator <=N*N<=INT_MAX.
+	// Each worker's probability array then has at most23171 doubles (185368B).
+	if (probe && all_genotypes_included && e->N_indv <= 46340 && count_workers > 0)
+	{
+		const unsigned int samples = e->N_indv;
+		auto work = [probe, samples](const char *bytes, size_t size, hwe_record_result &record)
+		{
+			record.counts_valid = probe(bytes, size, samples, record.counts);
+			record.statistics_valid = false;
+			if (!record.counts_valid) return;
+#if FLT_EVAL_METHOD == 0
+			// Extra-precision targets keep floating evaluation in the original
+			// serial path, without intermediate stores in a worker result.
+			const hwe_raw_counts &counts = record.counts;
+			hwe_numeric_result &statistics = record.statistics;
+			const unsigned int b11 = counts.hom_reference, b12 = counts.heterozygous, b22 = counts.hom_alternate;
+			const unsigned int non_missing = counts.reference + counts.alternate;
+			const double freq = counts.reference / (double)non_missing;
+			const double tot = b11 + b12 + b22;
+			statistics.expected_reference = freq * freq * tot;
+			statistics.expected_heterozygous = 2.0 * freq * (1.0-freq) * tot;
+			statistics.expected_alternate = (1.0-freq) * (1.0-freq) * tot;
+			const double exp_11 = statistics.expected_reference, exp_12 = statistics.expected_heterozygous,
+				exp_22 = statistics.expected_alternate;
+			statistics.chisq = ( (b11-exp_11)*(b11-exp_11) ) / exp_11
+				+ ( (b12-exp_12)*(b12-exp_12) ) / exp_12
+				+ ( (b22-exp_22)*(b22-exp_22) ) / exp_22;
+			record.statistics_valid = entry::SNPHWE_checked(b12, b11, b22,
+				statistics.p_hwe, statistics.p_low, statistics.p_high) == 0;
+#endif
+		};
+		auto commit = [&](const char *bytes, size_t size, const hwe_record_result &record)
+		{
+			committed_line.assign(bytes, bytes+size);
+			process_row(committed_line, &record);
+		};
+		try { parallel.reset(new hwe_parallel(count_workers, 2*params.hwe_threads, work, commit)); }
+		catch (const std::exception &) { /* Setup failure keeps the original serial path. */ }
 	}
+	while (!eof())
+	{
+		get_entry(variant_line);
+		if (parallel && parallel->append(variant_line)) continue;
+		if (parallel) parallel->flush();
+		// Empty and oversized rows never enter the pool. In particular, an
+		// empty read on a failed gzip stream cannot grow an unbounded queue.
+		process_row(variant_line, NULL);
+	}
+	if (parallel) parallel->flush();
+	parallel.reset();
 	delete e;
 }
 
@@ -682,6 +921,39 @@ void variant_file::output_indv_freq_burden(const parameters &params, int double_
 	}
 }
 
+void variant_file::for_each_depth_record(entry *e, int thread_budget, int input_workers,
+ const std::function<void(const depth_record_result *)> &commit_row)
+{
+ std::unique_ptr<depth_parallel> parallel;
+ vector<char> variant_line;
+ const depth_raw_probe probe = thread_budget > 1 ? e->get_depth_raw_probe() : NULL;
+ const int workers = thread_budget-1-input_workers;
+ if (probe && workers > 0 && e->N_indv && e->N_indv <= depth_parallel::batch_bytes)
+ {
+  const unsigned int samples = e->N_indv;
+  auto process = [probe, samples](const char *bytes, size_t size, depth_record_result &record)
+  {
+   record.values_valid = probe(bytes, size, samples, record.depths);
+  };
+  auto commit = [&](const char *bytes, size_t size, const depth_record_result &record)
+  {
+   e->reset_span(bytes, size);
+   commit_row(&record);
+  };
+  try { parallel.reset(new depth_parallel(workers, 2*thread_budget, samples, process, commit)); }
+  catch (const std::exception &) { /* Preserve serial behavior if worker setup fails. */ }
+ }
+ while (!eof())
+ {
+  get_entry(variant_line);
+  if (parallel && parallel->append(variant_line)) continue;
+  if (parallel) parallel->flush();
+  e->reset(variant_line);
+  commit_row(NULL);
+ }
+ if (parallel) parallel->flush();
+}
+
 void variant_file::output_individuals_by_mean_depth(const parameters &params)
 {
 	// Output information regarding the mean depth for each individual
@@ -690,6 +962,8 @@ void variant_file::output_individuals_by_mean_depth(const parameters &params)
 
 	LOG.printLOG("Outputting Mean Depth by Individual\n");
 	string output_file = params.output_prefix + ".idepth";
+	const int input_workers = params.stats_threads > 1
+		? enable_parallel_input(params.stats_threads, output_file, params.stream_out) : 0;
 	streambuf * buf;
 	ofstream temp_out;
 	if (!params.stream_out)
@@ -707,17 +981,18 @@ void variant_file::output_individuals_by_mean_depth(const parameters &params)
 	vector<double> depth_sum(meta_data.N_indv, 0.0);
 	vector<int> count(meta_data.N_indv, 0);
 	int depth;
-	vector<char> variant_line;
 	entry *e = get_entry_object();
-	while(!eof())
+	depth_raw_values raw_depths;
+	auto process_row = [&](const depth_record_result *record)
 	{
-		get_entry(variant_line);
-		e->reset(variant_line);
 		N_entries += e->apply_filters(params);
 
 		if(!e->passed_filters)
-			continue;
+			return;
 		N_kept_entries++;
+		const bool raw = record ? record->values_valid && e->adopt_raw_depths(record->depths)
+			: e->try_get_raw_depths(raw_depths);
+		const vector<int> &depths = record ? record->depths.values : raw_depths.values;
 
 		for (unsigned int ui=0; ui<meta_data.N_indv; ui++)
 		{
@@ -726,8 +1001,8 @@ void variant_file::output_individuals_by_mean_depth(const parameters &params)
 
 			if (e->include_genotype[ui] == true)
 			{
-				e->parse_genotype_entry(ui, false, false, true);
-				depth = e->get_indv_DEPTH(ui);
+				if (!raw) e->parse_genotype_entry(ui, false, false, true);
+				depth = raw ? depths[ui] : e->get_indv_DEPTH(ui);
 				if (depth >= 0)
 				{
 					depth_sum[ui] += depth;
@@ -735,7 +1010,8 @@ void variant_file::output_individuals_by_mean_depth(const parameters &params)
 				}
 			}
 		}
-	}
+	};
+	for_each_depth_record(e, params.stats_threads, input_workers, process_row);
 
 	for (unsigned int ui=0; ui<meta_data.N_indv; ui++)
 	{
@@ -871,6 +1147,8 @@ void variant_file::output_indv_missingness(const parameters &params)
 
 	LOG.printLOG("Outputting Individual Missingness\n");
 	string output_file = params.output_prefix + ".imiss";
+	const int input_workers = params.stats_threads > 1
+		? enable_parallel_input(params.stats_threads, output_file, params.stream_out) : 0;
 
 	streambuf * buf;
 	ofstream temp_out;
@@ -890,20 +1168,53 @@ void variant_file::output_indv_missingness(const parameters &params)
 	vector<unsigned int> indv_N_missing(meta_data.N_indv, 0), indv_N_tot(meta_data.N_indv, 0);
 	vector<unsigned int> indv_N_geno_filtered(meta_data.N_indv, 0);
 	pair<int, int> alleles;
-	vector<char> variant_line;
 	entry *e = get_entry_object();
+	const bool all_genotypes = can_count_all_genotypes(params, *e);
+	vector<int> allele_counts;
+	unsigned int non_missing;
+	unsigned int complete_sites = 0;
 
-	while(!eof())
+
+	stats_pending_entry pending(e);
+	const bool format_in_workers = all_genotypes && unfiltered_stats_records(params);
+	const std::ios_base::fmtflags output_flags = out.flags();
+	const std::streamsize output_precision = out.precision();
+	const std::locale output_locale = out.getloc();
+	auto prepare = [&](const char *bytes, size_t size, hwe_record_result &record)
 	{
-		get_entry(variant_line);
-		e->reset(variant_line);
+		if (format_in_workers)
+			format_stats_record(bytes, size, record, stats_output_kind::individual_missing, false,
+				output_flags, output_precision, output_locale);
+	};
+	auto publish = [&](const char *bytes, size_t size, const hwe_record_result &record)
+	{
+		if (!record.output_valid) return false;
+		++N_entries;
+		++N_kept_entries;
+		++complete_sites;
+		pending.remember(bytes, size, record);
+		return true;
+	};
+
+	auto process_row = [&](const vector<char> &row, const hwe_record_result *precomputed)
+	{
+		pending.restore();
+		e->reset(row);
 		N_entries += e->apply_filters(params);
 
 		if(!e->passed_filters)
-			continue;
+			return;
 		N_kept_entries++;
 
-		e->parse_basic_entry();
+		e->parse_basic_entry(all_genotypes);
+		if (all_genotypes && try_get_counted_alleles(e, true, precomputed, allele_counts, non_missing) &&
+			non_missing == 2*e->N_indv)
+		{
+			// Every included sample contributes one complete call. Apply this
+			// shared integer count once at output instead of touching N arrays.
+			++complete_sites;
+			return;
+		}
 		e->parse_kept_genotype_entries(true);
 		for (ui=0; ui<meta_data.N_indv; ui++)
 		{
@@ -920,12 +1231,14 @@ void variant_file::output_indv_missingness(const parameters &params)
 				indv_N_missing[ui]++;
 			indv_N_tot[ui]++;
 		}
-	}
+	};
+	for_each_counted_record(params, e, input_workers, process_row, NULL, prepare, publish);
 
 	for (ui=0; ui<meta_data.N_indv; ui++)
 	{
 		if (include_indv[ui] == false)
 			continue;
+		indv_N_tot[ui] += complete_sites;
 		out << meta_data.indv[ui] << "\t" << indv_N_tot[ui] << "\t";
 		out << indv_N_geno_filtered[ui] << "\t" << indv_N_missing[ui] << "\t";
 		out << indv_N_missing[ui] / double(indv_N_tot[ui]) << endl;
@@ -943,6 +1256,8 @@ void variant_file::output_site_missingness(const parameters &params)
 	LOG.printLOG("Outputting Site Missingness\n");
 
 	string output_file = params.output_prefix + ".lmiss";
+	const int input_workers = params.stats_threads > 1
+		? enable_parallel_input(params.stats_threads, output_file, params.stream_out) : 0;
 
 	streambuf * buf;
 	ofstream temp_out;
@@ -960,28 +1275,69 @@ void variant_file::output_site_missingness(const parameters &params)
 	unsigned int ui;
 	unsigned int site_N_missing, site_N_tot, site_N_geno_filtered;
 	pair<int, int> alleles;
-	vector<char> variant_line;
 	entry *e = get_entry_object();
+	const bool all_genotypes = can_count_all_genotypes(params, *e);
+	vector<int> allele_counts;
+	unsigned int non_missing;
 
 	out << "CHR\tPOS\tN_DATA\tN_GENOTYPE_FILTERED\tN_MISS\tF_MISS" << endl;
 
-	while(!eof())
+
+	const bool filtered_records = typeid(*e) == typeid(vcf_entry) && quality_depth_filters_only(params);
+	const vector<bool> included_samples(include_indv);
+	stats_pending_entry pending(e, filtered_records ? &params : NULL);
+	const bool format_in_workers = all_genotypes && unfiltered_stats_records(params);
+	const std::ios_base::fmtflags output_flags = out.flags();
+	const std::streamsize output_precision = out.precision();
+	const std::locale output_locale = out.getloc();
+	auto prepare = [&](const char *bytes, size_t size, hwe_record_result &record)
 	{
-		get_entry(variant_line);
-		e->reset(variant_line);
+		if (filtered_records)
+			format_filtered_missingness_record(bytes, size, params, included_samples, record,
+				output_flags, output_precision, output_locale);
+		else if (format_in_workers)
+			format_stats_record(bytes, size, record, stats_output_kind::site_missing, false,
+				output_flags, output_precision, output_locale);
+	};
+	auto publish = [&](const char *bytes, size_t size, const hwe_record_result &record)
+	{
+		if (!record.output_valid) return false;
+		++N_entries;
+		++N_kept_entries;
+		out.write(record.output_text.data(), record.output_text.size());
+		out.flush();
+		pending.remember(bytes, size, record);
+		return true;
+	};
+
+	auto process_row = [&](const vector<char> &row, const hwe_record_result *precomputed)
+	{
+		if (filtered_records && !precomputed) {
+			hwe_record_result prepared = {};
+			prepared.last_in_batch = true;
+			prepare(row.data(), row.size(), prepared);
+			if (publish(row.data(), row.size(), prepared)) return;
+		}
+		pending.restore();
+		e->reset(row);
 		N_entries += e->apply_filters(params);
 
 		if(!e->passed_filters)
-			continue;
+			return;
 		N_kept_entries++;
 
-		e->parse_basic_entry();
-		e->parse_kept_genotype_entries(true);
+		e->parse_basic_entry(all_genotypes);
+		const bool complete = all_genotypes &&
+			try_get_counted_alleles(e, true, precomputed, allele_counts, non_missing) &&
+			non_missing == 2*e->N_indv;
+		if (!complete) e->parse_kept_genotype_entries(true);
 
 		site_N_missing = 0;
-		site_N_tot = 0;
+		site_N_tot = complete ? 2*e->N_indv : 0;
 		site_N_geno_filtered = 0;
-		for (ui=0; ui<meta_data.N_indv; ui++)
+		// Incomplete, filtered, non-biallelic and other-format records retain
+		// the legacy ploidy/phase rules, including phased missing calls.
+		for (ui=0; !complete && ui<meta_data.N_indv; ui++)
 		{
 			if (include_indv[ui] == false)
 				continue;
@@ -1011,7 +1367,8 @@ void variant_file::output_site_missingness(const parameters &params)
 		}
 		out << e->get_CHROM() << "\t" << e->get_POS() << "\t" << site_N_tot << "\t" << site_N_geno_filtered << "\t";
 		out << site_N_missing << "\t" << double(site_N_missing) / double(site_N_tot) << endl;
-	}
+	};
+	for_each_counted_record(params, e, input_workers, process_row, NULL, prepare, publish, filtered_records);
 	delete e;
 }
 
@@ -1292,8 +1649,6 @@ void variant_file::output_haplotype_count(const parameters &params)
 			}
 		}
 	}
-	delete e;
-
 	if (idx == prev_idx)
 	{	// Output any remaining data from last chromosome
 		if (have_data == true)
@@ -1323,6 +1678,8 @@ void variant_file::output_haplotype_count(const parameters &params)
 			out << endl;
 		}
 	}
+	// The final bin still uses the entry's sample inclusion mask.
+	delete e;
 }
 
 namespace
@@ -3023,6 +3380,10 @@ void variant_file::output_FILTER_summary(const parameters &params)
 	// Output a summary of sites in various FILTER categories.
 	LOG.printLOG("Outputting Filter Summary (for bi-allelic loci only)\n");
 
+	string output_file = params.output_prefix + ".FILTER.summary";
+	if (params.stats_threads > 1)
+		enable_parallel_input(params.stats_threads, output_file, params.stream_out);
+
 	map<string, unsigned int> model_to_idx;
 	model_to_idx["AC"] = 0;
 	model_to_idx["AG"] = 1;
@@ -3086,7 +3447,6 @@ void variant_file::output_FILTER_summary(const parameters &params)
 
 	sort(count_to_FILTER.begin(), count_to_FILTER.end());
 
-	string output_file = params.output_prefix + ".FILTER.summary";
 	streambuf * buf;
 	ofstream temp_out;
 	if (!params.stream_out)
@@ -3384,6 +3744,10 @@ void variant_file::output_TsTv_by_quality(const parameters &params)
 {
 	// Output Ts/Tv ratios in bins of a given size.
 	LOG.printLOG("Outputting Ts/Tv By Quality\n");
+
+	string output_file = params.output_prefix + ".TsTv.qual";
+	if (params.stats_threads > 1)
+		enable_parallel_input(params.stats_threads, output_file, params.stream_out);
 	map<double, pair<unsigned int, unsigned int> > TsTv_counts;
 	double max_qual = -numeric_limits<double>::max(), min_qual=numeric_limits<double>::max();
 
@@ -3438,7 +3802,6 @@ void variant_file::output_TsTv_by_quality(const parameters &params)
 			LOG.warning("Unknown model type. Not a SNP? " + e->get_CHROM() + ":" + output_log::int2str(e->get_POS()) +"\n");
 	}
 
-	string output_file = params.output_prefix + ".TsTv.qual";
 	streambuf * buf;
 	ofstream temp_out;
 	if (!params.stream_out)
@@ -3475,7 +3838,9 @@ void variant_file::output_TsTv_by_quality(const parameters &params)
 	}
 	QUAL_vector[N_TsTv] = max_qual;
 
-	vector<double> Ts_sum_above(N_TsTv+1, 0.0), Tv_sum_above(N_TsTv+1, 0.0);
+	// The reverse sum and last output row need a zero sentinel at N_TsTv + 1.
+	const size_t above_size = static_cast<size_t>(N_TsTv) + 2;
+	vector<double> Ts_sum_above(above_size, 0.0), Tv_sum_above(above_size, 0.0);
 	idx = N_TsTv;
 	for (map<double, pair<unsigned int, unsigned int> >::reverse_iterator it=TsTv_counts.rbegin(); it != TsTv_counts.rend(); ++it)
 	{
@@ -3549,6 +3914,8 @@ void variant_file::output_site_depth(const parameters &params, bool output_mean)
 	string output_file = params.output_prefix + ".ldepth";
 	if (output_mean)
 		output_file += ".mean";
+	const int input_workers = params.stats_threads > 1
+		? enable_parallel_input(params.stats_threads, output_file, params.stream_out) : 0;
 	streambuf * buf;
 	ofstream temp_out;
 	if (!params.stream_out)
@@ -3568,18 +3935,19 @@ void variant_file::output_site_depth(const parameters &params, bool output_mean)
 		out << "SUM_DEPTH\tSUMSQ_DEPTH" << endl;
 
 	int depth;
-	vector<char> variant_line;
 	entry *e = get_entry_object();
+	depth_raw_values raw_depths;
 
-	while(!eof())
+	auto process_row = [&](const depth_record_result *record)
 	{
-		get_entry(variant_line);
-		e->reset(variant_line);
 		N_entries += e->apply_filters(params);
 
 		if(!e->passed_filters)
-			continue;
+			return;
 		N_kept_entries++;
+		const bool raw = record ? record->values_valid && e->adopt_raw_depths(record->depths)
+			: e->try_get_raw_depths(raw_depths);
+		const vector<int> &depths = record ? record->depths.values : raw_depths.values;
 
 		e->parse_basic_entry();
 
@@ -3595,8 +3963,8 @@ void variant_file::output_site_depth(const parameters &params, bool output_mean)
 			if (e->include_genotype[ui] == false)
 				continue;
 
-			e->parse_genotype_entry(ui, false, false, true);
-			depth = e->get_indv_DEPTH(ui);
+			if (!raw) e->parse_genotype_entry(ui, false, false, true);
+			depth = raw ? depths[ui] : e->get_indv_DEPTH(ui);
 			if (depth >= 0)
 			{
 				sum += depth;
@@ -3613,7 +3981,8 @@ void variant_file::output_site_depth(const parameters &params, bool output_mean)
 		}
 		else
 			out << sum << "\t" << sumsq << endl;
-	}
+	};
+	for_each_depth_record(e, params.stats_threads, input_workers, process_row);
 	delete e;
 }
 
@@ -3663,6 +4032,8 @@ void variant_file::output_weir_and_cockerham_fst(const parameters &params)
 	}
 
 	string output_file = params.output_prefix + ".weir.fst";
+	const int input_workers = params.stats_threads > 1
+		? enable_parallel_input(params.stats_threads, output_file, params.stream_out) : 0;
 	streambuf * buf;
 	ofstream temp_out;
 	if (!params.stream_out)
@@ -3678,30 +4049,58 @@ void variant_file::output_weir_and_cockerham_fst(const parameters &params)
 	out << "CHROM\tPOS\tWEIR_AND_COCKERHAM_FST" << endl;
 
 	entry *e = get_entry_object();
-	vector<char> variant_line;
+	// Population member lists already include the global sample mask. Raw
+	// validation may inspect extra samples, but only selected members count.
+	const bool raw_genotypes = can_count_unfiltered_genotypes(params, *e);
+	const hwe_raw_probe probe = raw_genotypes ? e->get_hwe_raw_probe() : NULL;
+	vector<vector<unsigned int> > population_members;
+	// Bound optional population results in the fixed-size queue. Larger
+	// population sets retain the original parser and count path.
+	if (probe && N_pops <= 128)
+	{
+		population_members.resize(N_pops);
+		for (unsigned int i=0; i<N_pops; ++i)
+			for (unsigned int j=0; j<meta_data.N_indv; ++j)
+				if (indvs_in_pops[i][j]) population_members[i].push_back(j);
+	}
+	hwe_record_result serial_counts;
+
 
 	double sum1=0.0, sum2 = 0.0;
 	double sum3=0.0, count = 0.0;
 
-	while(!eof())
+	auto process_row = [&](const vector<char> &row, const hwe_record_result *precomputed)
 	{
-		get_entry(variant_line);
-		e->reset(variant_line);
+		e->reset(row);
 		N_entries += e->apply_filters(params);
 
 		if(!e->passed_filters)
-			continue;
+			return;
 		N_kept_entries++;
 
 		e->parse_basic_entry(true);
-		e->parse_full_entry(true);
-		e->parse_genotype_entries(true);
+		const hwe_record_result *counts = precomputed;
+		bool counted = false;
+		if (probe && !population_members.empty() && e->get_N_alleles() == 2)
+		{
+			if (!counts)
+			{
+				serial_counts.counts_valid = probe(row.data(), row.size(), e->N_indv, serial_counts.counts);
+				if (serial_counts.counts_valid)
+					count_population_genotypes(row.data()+serial_counts.counts.samples_offset,
+						population_members, serial_counts.population_counts);
+				counts = &serial_counts;
+			}
+			counted = counts->counts_valid && counts->population_counts.size() == 3*N_pops &&
+				e->adopt_hwe_raw_counts(counts->counts, true, true);
+		}
+		if (!counted) e->parse_genotype_entries(true);
 
 		unsigned int N_alleles = e->get_N_alleles();
-		if (e->is_diploid() == false)
+		if (!counted && e->is_diploid() == false)
 		{
 			LOG.one_off_warning("\tFst: Only using diploid sites.");
-			continue;
+			return;
 		}
 
 		vector<unsigned int> N_hom, N_het;
@@ -3717,7 +4116,15 @@ void variant_file::output_weir_and_cockerham_fst(const parameters &params)
 
 		for (unsigned int i=0; i<N_pops; i++)
 		{
-			e->get_multiple_genotype_counts(indvs_in_pops[i], e->include_genotype, N_hom, N_het);
+			if (counted)
+			{
+				N_hom.assign(2, 0);
+				N_hom[0] = counts->population_counts[3*i];
+				N_hom[1] = counts->population_counts[3*i+2];
+				N_het.assign(2, counts->population_counts[3*i+1]);
+			}
+			else
+				e->get_multiple_genotype_counts(indvs_in_pops[i], e->include_genotype, N_hom, N_het);
 
 			for (unsigned int j=0; j<N_alleles; j++)
 			{
@@ -3780,7 +4187,9 @@ void variant_file::output_weir_and_cockerham_fst(const parameters &params)
 			count++;
 		}
 		out << e->get_CHROM() << "\t" << e->get_POS() << "\t" << fst << endl;
-	}
+	};
+	for_each_counted_record(params, e, input_workers, process_row,
+		&population_members);
 
 	double weighted_Fst = sum1 / sum2;
 	double mean_Fst = sum3 / count;
@@ -3862,10 +4271,27 @@ void variant_file::output_windowed_weir_and_cockerham_fst(const parameters &para
 		indv_file.close();
 	}
 
+	const int input_workers = params.stats_threads > 1
+		? enable_parallel_input(params.stats_threads, params.output_prefix+".windowed.weir.fst", params.stream_out) : 0;
 	string CHROM; string last_chr = "";
 	vector<string> chrs;
-	vector<char> variant_line;
 	entry *e = get_entry_object();
+	// Population member lists already include the global sample mask. Raw
+	// validation may inspect extra samples, but only selected members count.
+	const bool raw_genotypes = can_count_unfiltered_genotypes(params, *e);
+	const hwe_raw_probe probe = raw_genotypes ? e->get_hwe_raw_probe() : NULL;
+	vector<vector<unsigned int> > population_members;
+	// Bound optional population results in the fixed-size queue. Larger
+	// population sets retain the original parser and count path.
+	if (probe && N_pops <= 128)
+	{
+		population_members.resize(N_pops);
+		for (unsigned int i=0; i<N_pops; ++i)
+			for (unsigned int j=0; j<meta_data.N_indv; ++j)
+				if (indvs_in_pops[i][j]) population_members[i].push_back(j);
+	}
+	hwe_record_result serial_counts;
+
 
 	// Each bin holds sum_a, sum_all, Fst and count. Empty leading bins never
 	// appear in the report, so leave them implicit for regional inputs.
@@ -3873,26 +4299,39 @@ void variant_file::output_windowed_weir_and_cockerham_fst(const parameters &para
 	double sum1=0.0, sum2 = 0.0;
 	double sum3=0.0, count = 0.0;
 
-	while(!eof())
+	auto process_row = [&](const vector<char> &row, const hwe_record_result *precomputed)
 	{
-		get_entry(variant_line);
-		e->reset(variant_line);
+		e->reset(row);
 		N_entries += e->apply_filters(params);
 
 		if(!e->passed_filters)
-			continue;
+			return;
 		N_kept_entries++;
 
 		e->parse_basic_entry(true);
-		e->parse_full_entry(true);
-		e->parse_genotype_entries(true);
+		const hwe_record_result *counts = precomputed;
+		bool counted = false;
+		if (probe && !population_members.empty() && e->get_N_alleles() == 2)
+		{
+			if (!counts)
+			{
+				serial_counts.counts_valid = probe(row.data(), row.size(), e->N_indv, serial_counts.counts);
+				if (serial_counts.counts_valid)
+					count_population_genotypes(row.data()+serial_counts.counts.samples_offset,
+						population_members, serial_counts.population_counts);
+				counts = &serial_counts;
+			}
+			counted = counts->counts_valid && counts->population_counts.size() == 3*N_pops &&
+				e->adopt_hwe_raw_counts(counts->counts, true, true);
+		}
+		if (!counted) e->parse_genotype_entries(true);
 
 		unsigned int N_alleles = e->get_N_alleles();
 
-		if (e->is_diploid() == false)
+		if (!counted && e->is_diploid() == false)
 		{
 			LOG.one_off_warning("\tFst: Only using diploid sites.");
-			continue;
+			return;
 		}
 
 		vector<unsigned int> N_hom, N_het;
@@ -3908,7 +4347,15 @@ void variant_file::output_windowed_weir_and_cockerham_fst(const parameters &para
 
 		for (unsigned int i=0; i<N_pops; i++)
 		{
-			e->get_multiple_genotype_counts(indvs_in_pops[i], e->include_genotype, N_hom, N_het);
+			if (counted)
+			{
+				N_hom.assign(2, 0);
+				N_hom[0] = counts->population_counts[3*i];
+				N_hom[1] = counts->population_counts[3*i+2];
+				N_het.assign(2, counts->population_counts[3*i+1]);
+			}
+			else
+				e->get_multiple_genotype_counts(indvs_in_pops[i], e->include_genotype, N_hom, N_het);
 
 			for (unsigned int j=0; j<N_alleles; j++)
 			{
@@ -3991,7 +4438,9 @@ void variant_file::output_windowed_weir_and_cockerham_fst(const parameters &para
 			sum3 += fst;
 			count++;
 		}
-	}
+	};
+	for_each_counted_record(params, e, input_workers, process_row,
+		&population_members);
 
 	double weighted_Fst = sum1 / sum2;
 	double mean_Fst = sum3 / count;
@@ -4046,6 +4495,8 @@ void variant_file::output_per_site_nucleotide_diversity(const parameters &params
 
 	LOG.printLOG("Outputting Per-Site Nucleotide Diversity Statistics...\n");
 	string output_file = params.output_prefix + ".sites.pi";
+	const int input_workers = params.stats_threads > 1
+		? enable_parallel_input(params.stats_threads, output_file, params.stream_out) : 0;
 	streambuf * buf;
 	ofstream temp_out;
 	if (!params.stream_out)
@@ -4060,32 +4511,55 @@ void variant_file::output_per_site_nucleotide_diversity(const parameters &params
 	ostream out(buf);
 	out << "CHROM\tPOS\tPI" << endl;
 
-	vector<char> variant_line;
 	entry *e = get_entry_object();
+	const bool all_genotypes = can_count_all_genotypes(params, *e);
 	vector<int> allele_counts;
 
-	while(!eof())
+	stats_pending_entry pending(e);
+	const bool format_in_workers = all_genotypes && unfiltered_stats_records(params);
+	const std::ios_base::fmtflags output_flags = out.flags();
+	const std::streamsize output_precision = out.precision();
+	const std::locale output_locale = out.getloc();
+	auto prepare = [&](const char *bytes, size_t size, hwe_record_result &record)
 	{
-		get_entry(variant_line);
-		e->reset(variant_line);
+		if (format_in_workers)
+			format_stats_record(bytes, size, record, stats_output_kind::site_pi, params.suppress_allele_output,
+				output_flags, output_precision, output_locale);
+	};
+	auto publish = [&](const char *bytes, size_t size, const hwe_record_result &record)
+	{
+		if (!record.output_valid) return false;
+		++N_entries;
+		++N_kept_entries;
+		out.write(record.output_text.data(), record.output_text.size());
+		out.flush();
+		pending.remember(bytes, size, record);
+		return true;
+	};
+
+	auto process_row = [&](const vector<char> &row, const hwe_record_result *precomputed)
+	{
+		pending.restore();
+		e->reset(row);
 		N_entries += e->apply_filters(params);
 
 		if(!e->passed_filters)
-			continue;
+			return;
 		N_kept_entries++;
 
 		e->parse_basic_entry(true);
-		e->parse_full_entry(true);
-		e->parse_genotype_entries(true);
+		unsigned int N_non_missing_chr;
+		const bool counted = try_get_counted_alleles(
+			e, all_genotypes, precomputed, allele_counts, N_non_missing_chr);
+		if (!counted) e->parse_genotype_entries(true);
 
-		if (e->is_diploid() == false)
+		if (!counted && e->is_diploid() == false)
 		{
 			LOG.one_off_warning("\tsitePi: Only using fully diploid sites.");
-			continue;
+			return;
 		}
 
-		unsigned int N_non_missing_chr;
-		e->get_allele_counts(allele_counts, N_non_missing_chr);
+		if (!counted) e->get_allele_counts(allele_counts, N_non_missing_chr);
 		unsigned int total_alleles = std::accumulate(allele_counts.begin(), allele_counts.end(), 0);
 
 		unsigned int N_alleles = e->get_N_alleles();
@@ -4100,7 +4574,8 @@ void variant_file::output_per_site_nucleotide_diversity(const parameters &params
 		double pi = (mismatches/static_cast<double>(pairs));
 
 		out << e->get_CHROM() << "\t" << e->get_POS() << "\t" << pi << endl;
-	}
+	};
+	for_each_counted_record(params, e, input_workers, process_row, NULL, prepare, publish);
 	delete e;
 }
 

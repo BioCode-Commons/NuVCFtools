@@ -175,7 +175,7 @@ sub line_batches
 # record. Errors travel behind earlier records, including earlier batches.
 sub prepared_line_batches
 {
-    my ($reader,$prepare,$bytes,$weight) = @_;
+    my ($reader,$prepare,$bytes,$weight,$batch_serial,$quiet_prepare) = @_;
     $bytes=positive_integer($bytes,'--worker-batch-bytes');
     my $index=0;
     my $ended=0;
@@ -183,16 +183,28 @@ sub prepared_line_batches
         return undef if $ended;
         my @items;
         my $size=0;
-        while ($size < ($serial_reader ? 1 : $bytes) && !$ended) {
+        while ($size < ($serial_reader && !$batch_serial ? 1 : $bytes) && !$ended) {
             my ($line,$value,$warning,$error,$error_status);
             $warning='';
+            # A caller with a quiet reader may accept ordinary rows without
+            # allocating a diagnostic capture handle. Returning undef keeps
+            # exceptional preparation on the original captured path below.
+            if ($quiet_prepare) {
+                $line=$reader->();
+                if (defined($line) && defined($value=$quiet_prepare->($line))) {
+                    push @items,[$index++,$value];
+                    $size += $weight ? $weight->($line) : length($line);
+                    next;
+                }
+            }
+#line 180
             {
                 local *STDERR;
                 open(STDERR,'>',\$warning) or die "Capture reader diagnostics: $!\n";
                 local $! = 0;
                 local $? = 0;
                 my $ok=eval {
-                    $line=$reader->();
+                    $line=$reader->() unless $quiet_prepare;
                     $value=$prepare->($line) if defined $line;
                     1;
                 };

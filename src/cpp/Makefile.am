@@ -1,4 +1,10 @@
-bin_PROGRAMS = vcftools
+bin_PROGRAMS = vcftools nuvcf-subset-native
+libexec_PROGRAMS = nuvcf-validator-native
+
+nuvcf_subset_native_SOURCES = nuvcf_subset_native.cpp
+nuvcf_validator_native_SOURCES = nuvcf_validator_native.cpp
+nuvcf_validator_native_CXXFLAGS = $(AM_CXXFLAGS) -pthread
+nuvcf_validator_native_LDFLAGS = -pthread
 
 vcftools_CPPFLAGS = $(ZLIB_CFLAGS)
 vcftools_LDADD = $(ZLIB_LIBS)
@@ -13,6 +19,12 @@ vcftools_SOURCES = \
 	bcf_file.h \
 	bgzf.c \
 	bgzf.h \
+	bgzf_parallel.cpp \
+	bgzf_parallel.h \
+	bgzf_input.cpp \
+	bgzf_input.h \
+	depth_parallel.cpp \
+	depth_parallel.h \
 	dgeev.cpp \
 	dgeev.h \
 	entry.cpp \
@@ -24,6 +36,8 @@ vcftools_SOURCES = \
 	gamma.h \
 	header.cpp \
 	header.h \
+	hwe_parallel.cpp \
+	hwe_parallel.h stats_record.h \
 	khash.h \
 	knetfile.c \
 	knetfile.h \
@@ -33,6 +47,8 @@ vcftools_SOURCES = \
 	relatedness_block.h \
 	output_log.cpp \
 	output_log.h \
+	warning_cache.cpp \
+	warning_cache.h \
 	parameters.cpp \
 	parameters.h \
 	variant_file.cpp \

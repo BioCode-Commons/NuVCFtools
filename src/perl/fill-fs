@@ -82,7 +82,7 @@ sub flanking_sequence
 {
     my ($opts) = @_;
 
-    $$opts{faref} = FaSlice->new(file=>$$opts{refseq},size=>$$opts{reference_cache_size},oob=>'N');
+    $$opts{faref} = FaSlice->new(file=>$$opts{refseq},size=>$$opts{reference_cache_size},oob=>'N',prefetch_size=>65536);
 
     my $vcf = $$opts{vcf} = exists($$opts{file}) ? Vcf->new(file=>$$opts{file}) : Vcf->new(fh=>\*STDIN);
     $vcf->parse_header;
@@ -111,7 +111,7 @@ sub flanking_sequence
     flush_buffers($opts,\@lines,\@mask,1);
         return;
     }
-    my (@lines,@mask,@ready);
+    my (@lines,@mask,@ready); prepare_worker_mask_cache($opts);
     my $eof=0;
     local $$opts{emit_ready}=sub {
         my ($hline,$mask)=@_;
@@ -140,7 +140,7 @@ sub flanking_sequence
         next=>NuOrderedWorkers::prepared_line_batches($next_ready,sub { $_[0] },$$opts{worker_batch_bytes} || 4194304,
             sub { length(join("\t",@{$_[0][0]{line}}))+length($_[0][3]) }),
         work=>sub {
-            my ($batch)=@_;
+            my ($batch)=@_; prepare_worker_mask_cache($opts,$batch);
             for my $item (@$batch) {
                 my $task=NuOrderedWorkers::take_prepared_value($item);
                 next unless defined $task;
@@ -205,7 +205,7 @@ sub render_output_line
     my ($chr,$pos,$ref,$alt,$line)=@$hline{qw(chr pos ref alt line)};
     my $seq_pos=$$opts{length};
     my $reflen=length($ref);
-    $seq=mask_external_sequence($opts,$seq,$chr,$from,$to);
+    $seq=mask_sequence_cached($opts,$seq,$chr,$from,$to);
 
     my $reflen_ori = $reflen;
     my ($len,$indel,$off) = $$opts{vcf}->is_indel($ref,$alt);
@@ -304,3 +304,64 @@ sub apply_mask
 }
 
 
+
+# Keep the legacy mask routine and its caller at their original source locations.
+# On a cache miss, goto &sub is a Perl tail-call: it forwards the original @_
+# without adding a wrapper frame to legacy warnings or Carp diagnostics.
+sub mask_sequence_cached
+{
+    my ($opts,$seq,$chr,$from,$to)=@_;
+    my $cached;
+    {
+        local ($!,$?,$@);
+        if ((($$opts{workers} || 1)==1 || exists($$opts{mask_cache})) && ($$opts{vcf_mask} || $$opts{bed_mask})) {
+            if (!exists($$opts{mask_cache})) {
+                require NuTabixMaskCache;
+                $$opts{mask_cache}=NuTabixMaskCache->new(
+                    $$opts{file},$$opts{length},$$opts{vcf_mask},$$opts{bed_mask},$$opts{vcf});
+            }
+            $cached=$$opts{mask_cache} && $$opts{mask_cache}->get($chr,$from,$to);
+        }
+    }
+    goto &mask_external_sequence unless $cached;
+
+    for my $mask (@$cached) {
+        # Validated coordinates and alleles contain no tabs/newlines. Keep a
+        # local cursor so repeated masks and repeated regions start at row one.
+        my ($type,$file,$operations)=@$mask;
+        pos($operations)=0;
+        while ($operations =~ /([^\t\n]+)\t([^\n]+)\n/g) {
+            my ($pos,$ref)=($1,$2);
+            if ($type eq 'bed') { $pos++; $ref-=$from; }
+            apply_mask($opts,\$seq,$pos-$from,$ref,$$opts{mask_char}{$file});
+        }
+    }
+    $?=0; # Like the successful legacy tabix queries served by this cache.
+    return $seq;
+}
+
+
+# Load immutable helper code before forking; each child then supplies only its
+# own already-prepared batch. The main parser/reference/output order is intact.
+sub prepare_worker_mask_cache
+{
+    my ($opts,$batch)=@_;
+    local ($!,$?,$@);
+    return unless $$opts{vcf_mask} || $$opts{bed_mask};
+    if (!defined($batch)) {
+        $$opts{worker_mask_cache_available}=eval {
+            local $SIG{__WARN__}=sub { die @_ };
+            require NuTabixMaskCache;
+            require IPC::Open3;
+            require IO::Select;
+            require Symbol;
+            1;
+        } ? 1 : 0;
+        return;
+    }
+    return unless $$opts{worker_mask_cache_available};
+    $$opts{mask_cache}=eval {
+        local $SIG{__WARN__}=sub { die @_ };
+        NuTabixMaskCache->new_for_tasks($batch,$$opts{vcf_mask},$$opts{bed_mask});
+    };
+}

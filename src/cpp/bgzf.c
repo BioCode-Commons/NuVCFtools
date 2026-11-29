@@ -30,6 +30,7 @@
 #include <pthread.h>
 #include <sys/types.h>
 #include "bgzf.h"
+#include "bgzf_parallel.h"
 
 #ifdef _USE_KNETFILE
 #include "knetfile.h"
@@ -203,6 +204,11 @@ static int bgzf_compress(void *_dst, int *dlen, void *src, int slen, int level)
 	packInt32((uint8_t*)&dst[*dlen - 8], crc);
 	packInt32((uint8_t*)&dst[*dlen - 4], slen);
 	return 0;
+}
+
+int bgzf_compress_block(void *dst, int *dlen, void *src, int slen, int level)
+{
+	return bgzf_compress(dst, dlen, src, slen, level);
 }
 
 // Deflate the block in fp->uncompressed_block into fp->compressed_block. Also adds an extra field that stores the compressed block length.
@@ -533,6 +539,7 @@ static ssize_t mt_write(BGZF *fp, const void *data, size_t length)
 int bgzf_flush(BGZF *fp)
 {
 	if (!fp->is_write) return 0;
+	if (fp->parallel_writer) return bgzf_parallel_flush(fp);
 #ifdef BGZF_MT
 	if (fp->mt) return mt_flush(fp);
 #endif
@@ -577,7 +584,10 @@ ssize_t bgzf_write(BGZF *fp, const void *data, size_t length)
 		fp->block_offset += copy_length;
 		input += copy_length;
 		bytes_written += copy_length;
-		if (fp->block_offset == block_length && bgzf_flush(fp)) break;
+		if (fp->block_offset == block_length) {
+			int status = fp->parallel_writer? bgzf_parallel_queue(fp) : bgzf_flush(fp);
+			if (status) break;
+		}
 	}
 	return bytes_written;
 }
@@ -587,14 +597,19 @@ int bgzf_close(BGZF* fp)
 	int ret, block_length;
 	if (fp == 0) return -1;
 	if (fp->is_write) {
-		if (bgzf_flush(fp) != 0) return -1;
+		if (bgzf_flush(fp) != 0) {
+			bgzf_parallel_destroy(fp);
+			return -1;
+		}
 		fp->compress_level = -1;
 		block_length = deflate_block(fp, 0); // write an empty block
 		fwrite(fp->compressed_block, 1, block_length, (FILE*)fp->fp);
 		if (fflush((FILE*)fp->fp) != 0) {
+			bgzf_parallel_destroy(fp);
 			fp->errcode |= BGZF_ERR_IO;
 			return -1;
 		}
+		bgzf_parallel_destroy(fp);
 #ifdef BGZF_MT
 		if (fp->mt) mt_destroy((mtaux_t*)fp->mt);
 #endif

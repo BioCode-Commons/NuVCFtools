@@ -7,8 +7,10 @@ use strict;
 use warnings;
 use Carp;
 use Vcf;
+use FindBin;
 
 my $opts = parse_params();
+select_native_helper($opts);
 do_validation($opts);
 
 exit;
@@ -34,9 +36,15 @@ sub error
 
 sub parse_params
 {
-    my $opts = { unique=>0, duplicates=>0 };
+    my $opts = { unique=>0, duplicates=>0, workers=>1 };
     while (my $arg=shift(@ARGV))
     {
+        if ($arg eq '--workers') {
+            my $value=shift @ARGV;
+            error("--workers requires an integer from 1 to 16.\n")
+                unless defined($value) && $value =~ /^[0-9]+$/ && $value>=1 && $value<=16;
+            $$opts{workers}=$value; next;
+        }
         if ( $arg eq '-d' || $arg eq '--duplicates' ) { $$opts{duplicates}=1; next; }
         if ( $arg eq '-u' || $arg eq '--unique-messages' ) { $$opts{unique}=1; next; }
         if ( $arg eq '-?' || $arg eq '-h' || $arg eq '--help' ) { error(); }
@@ -44,6 +52,62 @@ sub parse_params
         error("Unknown parameter or non-existent file: \"$arg\". Run -h for help.\n");
     }
     return $opts;
+}
+
+# The script remains the compatibility entrypoint. The optional helper validates
+# common GT-only rows in native code; Vcf.pm retains every diagnostic and uses
+# the untouched original row whenever the native proof does not apply.
+sub select_native_helper
+{
+    my ($opts)=@_;
+    return unless Vcf->can('_native_validation_line') && Vcf->can('_native_validation_schema_matches');
+    return if $ENV{NUVCFTOOLS_DISABLE_NATIVE} || exists($ENV{MAX_VCF_LINE_LEN})
+        || ${^UNICODE} || exists($ENV{PERLIO}) || exists($ENV{PERL5OPT});
+    # Preserve legacy two-argument open/shell behavior for unusual paths.
+    return unless $$opts{file} && $$opts{file} =~ m{^[A-Za-z0-9_./-]+$};
+    return unless $$opts{file} && -f $$opts{file} && -r $$opts{file};
+    for my $path (
+        "$FindBin::RealBin/nuvcf-validator-native",
+        "$FindBin::RealBin/../libexec/nuvcf-validator-native",
+        "$FindBin::RealBin/../cpp/nuvcf-validator-native"
+    ) {
+        if (-x $path) { $$opts{native_helper}=$path; last; }
+    }
+}
+
+sub validation_reader
+{
+    my ($opts)=@_;
+    my %args = $$opts{file} ? (file=>$$opts{file}) : (fh=>\*STDIN);
+    if ($$opts{native_helper}) {
+        my $reader_args=\%args;
+        my $pid=open($$reader_args{fh},'-|');
+        die "Cannot start native validation: $!\n" unless defined $pid;
+        if (!$pid) {
+            if ($$opts{file} =~ /\.gz$/i) {
+                open(STDIN,'-|','gunzip','-c',$$opts{file})
+                    or die "Cannot decompress validation input: $!\n";
+            }
+            else {
+                open(STDIN,'<',$$opts{file}) or die "Cannot open validation input: $!\n";
+            }
+            exec $$opts{native_helper}, $$opts{workers};
+            die "Cannot execute native validator: $!\n";
+        }
+        $args{native_validation_stream}=1;
+        $args{_native_counts_buffer}=[];
+    }
+    return Vcf->new(%args,warn_duplicates=>$$opts{duplicates});
+}
+
+sub validate_reader
+{
+    my ($opts)=@_;
+    my $vcf=validation_reader($opts);
+    $vcf->run_validation(readonly_genotypes=>1,native_genotypes=>!!$$opts{native_helper});
+    if ($$opts{native_helper}) {
+        die "Native validator did not complete successfully.\n" unless $vcf->close();
+    }
 }
 
 sub do_validation
@@ -54,8 +118,7 @@ sub do_validation
 
     if ( !$$opts{unique} )
     {
-		my $vcf = Vcf->new(%opts, warn_duplicates=>$$opts{duplicates});
-        $vcf->run_validation(readonly_genotypes=>1);
+        validate_reader($opts);
         return;
     }
 
@@ -87,11 +150,14 @@ sub do_validation
             }
         }
         print_summary($opts);
+        if ($$opts{native_helper}) {
+            waitpid($pid,0);
+            die "Native validation child did not complete successfully.\n" if $?;
+        }
     } 
     else 
     {
-		my $vcf = Vcf->new(%opts, warn_duplicates=>$$opts{duplicates});
-        $vcf->run_validation(readonly_genotypes=>1);
+        validate_reader($opts);
         return;
     }
 }

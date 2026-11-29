@@ -163,7 +163,7 @@ sub get_base
     my ($self,$chr,$pos) = @_;
     if ( !$$self{chr} || $chr ne $$self{chr} || $pos<$$self{from} || $pos>$$self{to} )
     {
-        $self->read_chunk($chr,$pos);
+        $self->read_chunk_prefetched($chr,$pos);
     }
     $$self{nqueries}++;
     my $idx = $pos - $$self{from};
@@ -193,7 +193,7 @@ sub get_slice
     if ( $from>$to ) { $self->throw("Expected $from>$to\n"); }
     if ( !$$self{chr} || $chr ne $$self{chr} || $from<$$self{from} || $to>$$self{to} )
     {
-        $self->read_chunk($chr,$from);
+        $self->read_chunk_prefetched($chr,$from);
     }
     $$self{nqueries}++;
 
@@ -242,3 +242,32 @@ sub illumina_alleles_TOP_to_ref
 
 1;
 
+
+# Keep the first fetch, legacy miss boundaries, and error call stack unchanged.
+# goto is a genuine Perl tail-call, forwarding the original arguments on fallback.
+my $prefetch_legacy_reader = \&read_chunk;
+sub read_chunk_prefetched
+{
+    my ($self,$chr,$pos)=@_;
+    my $reader=UNIVERSAL::can($self,'read_chunk');
+    my $chunk;
+    {
+        local ($!,$?,$@);
+        local $SIG{__WARN__}=sub { die @_ };
+        eval {
+            if ($$self{prefetch_size} && $reader == $prefetch_legacy_reader) {
+                require NuFaidxPrefetch;
+                $chunk=NuFaidxPrefetch::get($self,$chr,$pos);
+            }
+            1;
+        };
+    }
+    goto &$reader unless defined $chunk;
+    $$self{chr}=$chr;
+    $$self{from}=$pos;
+    $$self{to}=$pos+length($chunk)-1;
+    $$self{chunk}=$chunk;
+    $!=0; $?=0;
+    return;
+}
+1;

@@ -280,12 +280,18 @@ sub close
 sub next_line
 {
     my ($self) = @_;
-    if ( @{$$self{buffer}} ) { return shift(@{$$self{buffer}}); }
+    if ( @{$$self{buffer}} ) {
+        $$self{_native_counts} = shift @{$$self{_native_counts_buffer}}
+            if $$self{native_validation_stream};
+        return shift(@{$$self{buffer}});
+    }
 
+# Keep legacy Perl warning locations stable around native-only additions.
+#line 285
     my $line;
     if ( !exists($$self{max_line_len}) ) 
     {
-        $line = readline($$self{fh});
+        $line = $$self{native_validation_stream} ? $self->_native_validation_line() : readline($$self{fh});
     }
     else
     {
@@ -311,10 +317,96 @@ sub _unread_line
 {
     my ($self,$line) = @_;
     unshift @{$$self{buffer}}, $line;
+    unshift @{$$self{_native_counts_buffer}}, $$self{_native_counts}
+        if $$self{native_validation_stream};
     return;
 }
 
+# Private transport used only by vcf-validator. The helper retains every input
+# byte, including unsupported records. A terminal marker distinguishes clean
+# input EOF from a crashed or truncated helper.
+sub _native_validation_line
+{
+    my ($self) = @_;
+    delete $$self{_native_counts};
+    return undef if $$self{_native_stream_complete};
+    my $wire = readline($$self{fh});
+    $self->throw("Truncated native validation stream.") unless defined $wire;
+    if ($wire eq "E\n") {
+        $$self{_native_stream_complete}=1;
+        $.=$$self{_native_line_number} || 0;
+        return undef;
+    }
+    if ($wire =~ s/^S(?:\t|\n)//) {
+        $self->throw("Duplicate native validation schema.") if $$self{_native_schema_seen}++;
+        chomp $wire;
+        my @fields=length($wire) ? split(/\t/,$wire,-1) : ();
+        $self->throw("Invalid native validation schema.") if @fields % 3;
+        my %schema;
+        while (@fields) {
+            my ($id,$number,$type)=splice(@fields,0,3);
+            $self->throw("Invalid native validation schema.") if exists $schema{$id};
+            $schema{$id}=[$number,$type];
+        }
+        $$self{_native_info_schema}=\%schema;
+        return $self->_native_validation_line();
+    }
+    if ($wire =~ s/^L\t//) {
+        my $end = readline($$self{fh});
+        $self->throw("Truncated native validation record.")
+            unless defined($end) && ($end eq "Z0\n" || $end eq "Z1\n");
+        chop $wire if $end eq "Z0\n";
+        $.=++$$self{_native_line_number};
+        return $wire;
+    }
+    my ($kind,$newline);
+    if ($wire =~ s/^([FNC])([01])\t//) { ($kind,$newline)=($1,$2); }
+    else { $self->throw("Invalid native validation record."); }
+    if ($kind eq 'N' || $kind eq 'C') {
+        $self->throw("Invalid native validation counts.")
+            unless $wire =~ s/^([0-9]+)\t([0-9]+)\t([0-9]+(?:,[0-9]+)*)\t//;
+        $$self{_native_counts}=[$1,$2,$3,$kind eq 'C'];
+    }
+    $self->throw("Truncated native validation record.") unless $wire =~ /\n\z/;
+    chop $wire unless $newline;
+    # Internal framing must not alter Perl's incidental "<handle> line N"
+    # diagnostics on a malformed record that takes the original decoder.
+    $.=++$$self{_native_line_number};
+    return $wire;
+}
 
+# Native declarations are only hints until matched against the actual Perl
+# parser. An unknown/malformed declaration or custom handler disables the site
+# proof; original row validation remains available without rereading the file.
+sub _native_validation_schema_matches
+{
+    my ($self)=@_;
+    return $$self{_native_schema_ok} if exists $$self{_native_schema_ok};
+    my $native=$$self{_native_info_schema};
+    return $$self{_native_schema_ok}=0 unless ref($native) eq 'HASH';
+    my %handlers = (
+        Integer=>\&VcfReader::validate_int, Float=>\&VcfReader::validate_float,
+        Character=>\&VcfReader::validate_char, String=>undef, Flag=>undef,
+    );
+    while (my ($id,$decl)=each %$native) {
+        my $actual=$$self{header}{INFO}{$id};
+        my $number=$$decl[0] eq '.' ? '-1' : $$decl[0];
+        my $type=$$decl[1];
+        return $$self{_native_schema_ok}=0 unless ref($actual) eq 'HASH'
+            && exists($handlers{$type}) && defined($$actual{Type}) && $$actual{Type} eq $type
+            && defined($$actual{Number}) && $$actual{Number} eq $number;
+        my $handler=$handlers{$type};
+        return $$self{_native_schema_ok}=0
+            if $handler ? (!$$actual{handler} || $$actual{handler} != $handler) : $$actual{handler};
+        return $$self{_native_schema_ok}=0
+            if $type eq 'Flag' ? defined($$actual{default})
+                : (!defined($$actual{default}) || $$actual{default} ne '.');
+    }
+    return $$self{_native_schema_ok}=1;
+}
+
+
+#line 318
 =head2 next_data_array
 
     About   : Reads next VCF line and splits it into an array. The last element is chomped.
@@ -2696,8 +2788,39 @@ sub run_validation
     my $warn_sorted=1;
     my $warn_duplicates = exists($$self{warn_duplicates}) ? $$self{warn_duplicates} : 1;
     my ($prev_chrm,$prev_pos);
-    while (my $line=$self->next_data_array()) 
+    my $native_schema = 0;
+    if ($options{native_genotypes} && $$self{native_validation_stream}) {
+        my $gt=$$self{header}{FORMAT}{GT};
+        my %seen;
+        $native_schema = ($$self{version} eq '4.1' || $$self{version} eq '4.2')
+            && ref($gt) eq 'HASH' && defined($$gt{Type}) && $$gt{Type} eq 'String'
+            && defined($$gt{Number}) && $$gt{Number} eq '1' && !$$gt{handler}
+            && @{$$self{columns} || []}>9;
+        for (my $i=9; $i<@{$$self{columns} || []}; $i++) {
+            $native_schema=0 if $seen{$$self{columns}[$i]}++;
+        }
+    }
+    while (1)
     {
+        my ($line,$native,$native_site);
+        if ($options{native_genotypes} && $$self{native_validation_stream}) {
+            my $raw=$self->next_line();
+            last unless defined $raw;
+            my $counts=$$self{_native_counts};
+            if ($native_schema && $counts && $$counts[0] == @{$$self{columns}}-9) {
+                # Only the opaque sample tail is omitted. Version-specific
+                # REF/ALT conversion and all site diagnostics remain unchanged.
+                $line=$self->next_site_array($raw);
+                $$line[8]='GT';
+                $native=$counts;
+                $native_site=$$counts[3] && $self->_native_validation_schema_matches()
+                    && ref($$self{header}{contig}{$$line[0]}) eq 'HASH';
+            }
+            else { $line=$self->next_data_array($raw); }
+        }
+        else { $line=$self->next_data_array(); }
+        last unless $line;
+#line 2695
         for (my $i=0; $i<@$line; $i++)
         {
             if (!defined($$line[$i]) or $$line[$i] eq '' ) 
@@ -2707,9 +2830,12 @@ sub run_validation
             }
         }
 
-        my $x = $self->next_data_hash($line,$options{readonly_genotypes});
-        $self->validate_line($x);
+        my $x = $native_site ? { CHROM=>$$line[0], POS=>$$line[1] }
+            : $native ? $self->next_prepared_hash($line,1)
+            : $self->next_data_hash($line,$options{readonly_genotypes});
+        $self->validate_line($x) unless $native_site;
 
+#line 2707
         # Is the position numeric?
         if ( !($$x{POS}=~/^\d+$/) ) { $self->warn("Expected integer for the position at $$x{CHROM}:$$x{POS}\n"); }
 
@@ -2734,6 +2860,11 @@ sub run_validation
             $prev_pos  = $$x{POS};
         }
 
+        # A complete native proof is warning-free under the exact header
+        # schema. Stream-order diagnostics above must still run on every row.
+        next if $native_site;
+
+#line 2731
         # The reference base: one of A,C,G,T,N, non-empty.
         my $err = $self->validate_ref_field($$x{REF});
         if ( $err ) { $self->warn("$$x{CHROM}:$$x{POS} .. $err\n"); }
@@ -2779,11 +2910,13 @@ sub run_validation
             if ( $err ) { $self->warn("column $gt at $$x{CHROM}:$$x{POS} .. $err\n"); }
         }
 
-        if ( scalar keys %{$$x{gtypes}} && (exists($$x{INFO}{AN}) || exists($$x{INFO}{AC})) )
+        if ( ($native || scalar keys %{$$x{gtypes}}) && (exists($$x{INFO}{AN}) || exists($$x{INFO}{AC})) )
         {
             my $nalt = scalar @{$$x{ALT}};
             if ( $nalt==1 && $$x{ALT}[0] eq '.' ) { $nalt=0; }
-            my ($an,$ac) = $self->calc_an_ac($$x{gtypes},$nalt);    # Allow alleles in ALT which are absent in samples
+            my ($an,$ac) = $native ? @{$native}[1,2]
+                : $self->calc_an_ac($$x{gtypes},$nalt);    # Allow absent ALT alleles
+#line 2781
             if ( exists($$x{INFO}{AN}) && $an ne $$x{INFO}{AN} ) 
             { 
                 $self->warn("$$x{CHROM}:$$x{POS} .. AN is $$x{INFO}{AN}, should be $an\n"); 

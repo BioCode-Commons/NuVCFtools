@@ -21,6 +21,20 @@ public:
         readable = true;
     }
 
+    template<class Iterator>
+    void reset(Iterator first, Iterator last)
+    {
+        row.assign(first, last);
+        position = 0;
+        readable = true;
+    }
+
+    // Immediate read-only inspection does not consume fields. Do not retain
+    // views or offsets across reset().
+    const std::string &buffer() const { return row; }
+    std::string::size_type offset() const { return position; }
+    bool available() const { return readable; }
+
     void read(std::string &value)
     {
         if (!readable)

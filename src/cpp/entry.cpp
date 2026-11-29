@@ -25,11 +25,20 @@ void entry::parse_kept_genotype_entries(bool GT, bool GQ, bool DP, bool FT)
 */
 void entry::SNPHWE(int obs_hets, int obs_hom1, int obs_hom2, double &p_hwe, double &p_lo, double &p_hi)
 {
+	const int error = SNPHWE_checked(obs_hets, obs_hom1, obs_hom2, p_hwe, p_lo, p_hi);
+	if (error == 91) LOG.error("Internal error: negative count in HWE test", 91);
+	if (error == 90) LOG.error("Internal error: SNP-HWE: Unable to allocate array", 90);
+}
+
+// The worker version never logs or exits. Its caller can retry the original
+// serial path at ordered commit if allocation fails.
+int entry::SNPHWE_checked(int obs_hets, int obs_hom1, int obs_hom2, double &p_hwe, double &p_lo, double &p_hi)
+{
 	p_hwe = 1.0; p_lo = 1.0; p_hi = 1.0; //p_hi_lo = 1.0;
-	if (obs_hom1 + obs_hom2 + obs_hets == 0 ) return;
+	if (obs_hom1 + obs_hom2 + obs_hets == 0 ) return 0;
 
 	if (obs_hom1 < 0 || obs_hom2 < 0 || obs_hets < 0)
-		LOG.error("Internal error: negative count in HWE test", 91);
+		return 91;
 
 	int obs_homc = obs_hom1 < obs_hom2 ? obs_hom2 : obs_hom1;
 	int obs_homr = obs_hom1 < obs_hom2 ? obs_hom1 : obs_hom2;
@@ -42,7 +51,7 @@ void entry::SNPHWE(int obs_hets, int obs_hom1, int obs_hom2, double &p_hwe, doub
 	const int n_het_probs = rare_copies / 2 + 1;
 	double * het_probs = (double *) malloc((size_t) n_het_probs * sizeof(double));
 	if (het_probs == NULL)
-		LOG.error("Internal error: SNP-HWE: Unable to allocate array", 90);
+		return 90;
 
 	/* start at midpoint */
 	int mid = rare_copies * (2 * genotypes - rare_copies) / (2 * genotypes);
@@ -109,6 +118,7 @@ void entry::SNPHWE(int obs_hets, int obs_hom1, int obs_hom2, double &p_hwe, doub
 	p_hwe = p_hwe > 1.0 ? 1.0 : p_hwe;
 
 	free(het_probs);
+	return 0;
 }
 
 void entry::make_typed_string(vector<char> &out, const string &in, bool typed)

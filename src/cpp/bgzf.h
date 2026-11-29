@@ -49,6 +49,7 @@ typedef struct {
     void *uncompressed_block, *compressed_block;
 	void *cache; // a pointer to a hash table
 	void *fp; // actual file handler; FILE* on writing; FILE* or knetFile* on reading
+	void *parallel_writer; // bounded C++ compression queue; NULL on the serial path
 #ifdef BGZF_MT
 	void *mt; // only used for multi-threading
 #endif

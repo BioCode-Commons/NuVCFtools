@@ -52,6 +52,20 @@ Output nucleotide diversity at a list of positions
 zcat input_file.vcf.gz | 
 .B vcftools
 --vcf - --site-pi --positions SNP_list.txt --out nucleotide_diversity
+.SH PARALLEL STATISTICS
+.B --stats-threads <integer>
+.RS 2
+Sets the total thread budget (1 to 256, default 1) for allele frequency/count,
+missingness, per-site nucleotide diversity, Fst, depth statistics, FILTER summaries,
+and Ts/Tv by quality. The budget includes the
+calling thread, supported BGZF input workers, and record-processing workers.
+Unsupported records and input formats retain the serial path. Filters,
+diagnostics, and output remain in input order. The number of queued records
+is bounded independently of the number of sites in the input.
+For --FILTER-summary and --TsTv-by-qual, only validated BGZF input is parallel;
+metadata reduction and output remain sequential. Their accumulators grow with
+the number of distinct FILTER categories or quality values.
+.RE
 .SH BASIC OPTIONS
 These options are used to specify the input and output files.
 .SS INPUT FILE OPTIONS

@@ -85,15 +85,15 @@ sub convert_to_tab
     $vcf->parse_header();
 
 
-    my $sample_order;
+    my ($sample_order,$simple_order,$packed_samples);
     NuOrderedWorkers::run(
         workers=>$$opts{workers} || 1,
-        next=>NuOrderedWorkers::prepared_line_batches(sub { $vcf->next_line() }, sub { $vcf->prepare_data_columns($_[0],($$opts{workers} || 1)>1) }, $$opts{worker_batch_bytes} || 4194304),
+        next=>NuOrderedWorkers::prepared_line_batches(sub { $vcf->next_line() }, sub { prepare_packed_columns($vcf,$_[0],($$opts{workers} || 1)>1) }, $$opts{worker_batch_bytes} || 4194304),
         work=>sub {
         my ($batch)=@_;
         for my $item (@$batch) {
         my $prepared=NuOrderedWorkers::take_prepared_value($item);
-        next unless defined $prepared;
+        next if !defined($prepared) || print_packed_snp_row($vcf,$prepared,$$item[0],$iupac,\$packed_samples) || print_simple_gt_row($vcf,$prepared,$$item[0],$iupac,\$simple_order);
         my $x=$vcf->next_prepared_hash($prepared,1,0,1);
         # Header columns define the possible sample names. Empty sample fields
         # can omit entries on any record, so retain the per-record existence check.
@@ -140,3 +140,179 @@ sub convert_to_tab
     });
 }
 
+
+# The ordinary hash parser remains the fallback for diagnostics and unusual
+# records. This path needs only checked columns and canonical, in-range GTs.
+sub print_simple_gt_row
+{
+    my ($vcf,$prepared,$number,$iupac,$order) = @_;
+    return 0 unless ($vcf->{version} || '') =~ /\A4\.[012]\z/;
+    return 0 if exists $vcf->{samples_to_parse};
+    my $items = ref($prepared) eq 'ARRAY' ? $prepared : [split(/\t/,$prepared,-1)];
+    return 0 unless @$items > 9 && @$items == @{$vcf->{columns}}
+        && defined($items->[7]) && $items->[8] eq 'GT';
+    # Versioned parsers normalize noncanonical alleles; keep that behavior there.
+    return 0 unless $items->[3] =~ /\A[ACGTN]+\z/
+        && $items->[4] =~ /\A(?:\.|[ACGTN]+(?:,[ACGTN]+)*)\z/;
+    # INFO is not printed, but malformed INFO must retain parser warnings.
+    my $info = $items->[7];
+    return 0 if substr($info,0,1) eq ';' || substr($info,0,1) eq '='
+        || index($info,';;') >= 0 || index($info,';=') >= 0;
+
+    if (!defined $$order)
+    {
+        my $columns = $vcf->{columns};
+        my %seen;
+        my @indices = (9..$#$columns);
+        for my $index (@indices)
+        {
+            if ($seen{$columns->[$index]}++) { $$order = []; return 0; }
+        }
+        $$order = [sort { $columns->[$a] cmp $columns->[$b] } @indices];
+    }
+    return 0 unless @{$$order};
+    return 1 if !$iupac && print_simple_snp_row($vcf,$items,$number,$$order);
+
+    my @alleles = ($items->[3],split(/,/,$items->[4]));
+    my %rendered;
+    for my $index (9..$#$items)
+    {
+        my $raw = $items->[$index];
+        next if exists $rendered{$raw};
+        my ($first,$second);
+        if ($raw =~ /\A([0-9]|\.)[|\/]([0-9]|\.)\z/) { ($first,$second) = ($1,$2); }
+        elsif ($raw =~ /\A([0-9]|\.)\z/) { ($first,$second) = ($1,''); }
+        else { return 0; }
+        return 0 if ($first ne '.' && $first > $#alleles)
+            || ($second ne '' && $second ne '.' && $second > $#alleles);
+        my $al1 = $first eq '.' ? '.' : $alleles[$first];
+        my $al2 = $second eq '' || $second eq '.' ? $second : $alleles[$second];
+        return 0 unless defined $al1 && defined $al2;
+        my $gt = $al1.'/'.$al2;
+        if ($iupac)
+        {
+            my $key = $al1.$al2;
+            return 0 unless exists $iupac->{$key};
+            $gt = $iupac->{$key};
+        }
+        $rendered{$raw} = $gt;
+    }
+
+    if ($number == 0)
+    {
+        print "#CHROM\tPOS\tREF";
+        print "\t",$vcf->{columns}[$_] for @{$$order};
+        print "\n";
+    }
+    # Bound output buffering even when alleles or the cohort are very large.
+    my $buffer = join("\t",@$items[0,1,3]);
+    for my $index (@{$$order})
+    {
+        my $value = "\t".$rendered{$items->[$index]};
+        if (length($buffer)+length($value) > 65536) { print $buffer; $buffer = ''; }
+        if (length($value) > 65536) { print $value; }
+        else { $buffer .= $value; }
+    }
+    print $buffer,"\n";
+    return 1;
+}
+
+
+# A bounded GT-only SNP row can be validated and translated as one string.
+# Indels, haploid calls and unusual records keep the general renderer above.
+sub print_simple_snp_row
+{
+    my ($vcf,$items,$number,$order) = @_;
+    my ($ref,$alt) = @$items[3,4];
+    return 0 unless length($ref)==1 && $alt =~ /\A[ACGTN]\z/;
+    # At most 16,384 three-byte GTs and their separators: less than 64 KiB.
+    # Check field lengths first so a malformed large field is never copied here.
+    return 0 if @$order > 16384 || grep { length($items->[$_]) != 3 } @$order;
+    my $tail = join("\t",@$items[@$order]);
+    pos($tail) = 0;
+    while (pos($tail)<length($tail))
+    {
+        # Bound the regex work stack to 64 complete genotypes per match.
+        return 0 unless $tail =~ /\G[01.][|\/][01.](?:\t[01.][|\/][01.]){0,63}(?:\t(?=[01.])|\z)/gc;
+    }
+    $tail =~ s/0/$ref/g;
+    $tail =~ s/1/$alt/g;
+    $tail =~ tr/|/\//;
+    if ($number == 0)
+    {
+        print "#CHROM\tPOS\tREF";
+        print "\t",$vcf->{columns}[$_] for @$order;
+        print "\n";
+    }
+    print join("\t",@$items[0,1,3]),"\t",$tail,"\n";
+    return 1;
+}
+
+
+# Ordinary rows can be checked without one temporary scalar per sample.
+# Keep the original parser and call stack for inference and malformed columns.
+sub prepare_packed_columns
+{
+    my ($vcf,$line,$packed) = @_;
+    if ($line && !ref($line) && defined($/) && !ref($/) && $/ eq "\n"
+        && ref($vcf->{columns}) eq 'ARRAY' && @{$vcf->{columns}} >= 8
+        && substr($line,-1,1) ne "\t")
+    {
+        my $fields = 1 + ($line =~ tr/\t/\t/);
+        if ($fields == @{$vcf->{columns}})
+        {
+            chomp($line);
+            return $line;
+        }
+    }
+    my $reader = $vcf->can('prepare_data_columns');
+    @_ = ($vcf,$line,$packed);
+    goto &$reader;
+}
+
+# Sorted, unique sample names need no genotype permutation. Keep their GT
+# fields as one bounded string instead of splitting and joining them again.
+sub print_packed_snp_row
+{
+    my ($vcf,$prepared,$number,$iupac,$sample_count) = @_;
+    return 0 if $iupac || ref($prepared) || length($prepared) > 1048576;
+    return 0 unless ($vcf->{version} || '') =~ /\A4\.[012]\z/;
+    return 0 if exists $vcf->{samples_to_parse};
+
+    if (!defined $$sample_count)
+    {
+        my $columns = $vcf->{columns};
+        $$sample_count = @$columns - 9;
+        $$sample_count = 0 if $$sample_count < 1 || $$sample_count > 16384;
+        for (my $i=10; $$sample_count && $i<@$columns; ++$i)
+        {
+            $$sample_count = 0 if $columns->[$i-1] ge $columns->[$i];
+        }
+    }
+    return 0 unless $$sample_count;
+    my @parts = split(/\t/,$prepared,10);
+    return 0 unless @parts == 10 && $parts[8] eq 'GT'
+        && $parts[3] =~ /\A[ACGTN]\z/ && $parts[4] =~ /\A[ACGTN]\z/;
+    my $info = $parts[7];
+    return 0 if substr($info,0,1) eq ';' || substr($info,0,1) eq '='
+        || index($info,';;') >= 0 || index($info,';=') >= 0;
+    my $tail = $parts[9];
+    # At most 16,384 three-byte GTs and separators: less than 64 KiB.
+    return 0 unless length($tail) == 4 * $$sample_count - 1;
+    pos($tail) = 0;
+    while (pos($tail) < length($tail))
+    {
+        return 0 unless $tail =~ /\G[01.][|\/][01.](?:\t[01.][|\/][01.]){0,63}(?:\t(?=[01.])|\z)/gc;
+    }
+    $tail =~ s/0/$parts[3]/g;
+    $tail =~ s/1/$parts[4]/g;
+    $tail =~ tr/|/\//;
+    if ($number == 0)
+    {
+        print "#CHROM\tPOS\tREF";
+        print "\t",$vcf->{columns}[$_] for 9..$#{$vcf->{columns}};
+        print "\n";
+    }
+    print join("\t",@parts[0,1,3]),"\t",$tail,"\n";
+    return 1;
+}

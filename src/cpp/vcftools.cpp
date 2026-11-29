@@ -20,6 +20,7 @@ int main(int argc, char *argv[])
 	params.read_parameters();
 
 	LOG.open(params.stream_out, params.stream_err, params.output_prefix);
+	LOG.configure_warning_cache(params.temp_dir, params.output_prefix);
 
 	LOG.printLOG("\nVCFtools - " + VCFTOOLS_VERSION + "\n");
 	LOG.printLOG("(C) Adam Auton and Anthony Marcketta 2009\n\n");

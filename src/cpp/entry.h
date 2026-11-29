@@ -21,6 +21,11 @@
 using namespace std;
 extern output_log LOG;
 
+struct depth_raw_values;
+struct hwe_raw_counts;
+typedef bool (*depth_raw_probe)(const char *, size_t, unsigned int, depth_raw_values &);
+typedef bool (*hwe_raw_probe)(const char *, size_t, unsigned int, hwe_raw_counts &);
+
 class entry
 {
 public:
@@ -100,6 +105,12 @@ public:
 
 	void get_allele_counts(vector<int> &out, unsigned int &N_non_missing_chr_out) const;
 	void get_allele_counts(vector<int> &out, unsigned int &N_non_missing_chr_out, const vector<bool> &include_indv, const vector<bool> &include_genotype) const;
+	// Optional output-only shortcut. Other formats keep the decoded path.
+	virtual bool try_get_raw_biallelic_diploid_counts(vector<int> &, unsigned int &,
+		unsigned int &, unsigned int &, unsigned int &) { return false; }
+	// On unsupported state, return false without changing any output.
+	bool try_get_biallelic_diploid_counts(vector<int> &allele_counts, unsigned int &non_missing,
+		unsigned int &hom_reference, unsigned int &heterozygous, unsigned int &hom_alternate) const;
 	void get_genotype_counts(unsigned int &out_N_hom1, unsigned int &out_N_het, unsigned int &out_N_hom2) const;
 	void get_genotype_counts(const vector<bool> &include_indv, const vector<bool> &include_genotype, unsigned int &out_N_hom1, unsigned int &out_N_het, unsigned int &out_N_hom2) const;
 	void get_multiple_genotype_counts(const vector<bool> &include_indv, const vector<bool> &include_genotype, vector<unsigned int> &out_N_hom, vector<unsigned int> &out_N_het) const;
@@ -163,6 +174,30 @@ public:
 	static int thin_pos;
 
 protected:
+	friend class variant_file;
+	// The entry still owns the copied row; only the intermediate vector is
+	// avoided when a bounded worker queue already provides a contiguous span.
+	virtual void reset_span(const char *data, size_t size)
+	{
+		vector<char> row;
+		if (size) row.assign(data, data+size);
+		reset(row);
+	}
+	// Pure worker probe and checked, ordered publication are deliberately
+	// separate. Only the output owner may adopt a result for its current row.
+	virtual depth_raw_probe get_depth_raw_probe() const { return NULL; }
+	virtual bool try_get_raw_depths(depth_raw_values &) { return false; }
+	virtual bool adopt_raw_depths(const depth_raw_values &) { return false; }
+	virtual hwe_raw_probe get_hwe_raw_probe() const { return NULL; }
+	// Only the HWE output owner may certify that no external code changes GT flags.
+	virtual bool adopt_hwe_raw_counts(const hwe_raw_counts &, bool, bool gt_state_owned=false) { return false; }
+	static int SNPHWE_checked(int, int, int, double &, double &, double &);
+	// Internal output shortcut: the caller owns the entry, has checked that
+	// all samples are included, and has disabled genotype-exclusion filters.
+	// Public callers must use the fully checked method above.
+	virtual bool try_get_raw_biallelic_diploid_counts_all_samples(vector<int> &, unsigned int &,
+		unsigned int &, unsigned int &, unsigned int &, bool gt_state_owned=false) { return false; }
+
 	// BCF fields may be unaligned. Read the stored type's exact width before
 	// any integer widening or float conversion, preserving its native bits.
 	template<typename T>

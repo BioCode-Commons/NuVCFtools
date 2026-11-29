@@ -7,6 +7,7 @@
  */
 
 #include "bcf_entry.h"
+#include <typeinfo>
 
 bcf_entry::bcf_entry(header &header_obj, vector<bool> &include_individual)
 {
@@ -337,10 +338,116 @@ void bcf_entry::parse_genotype_entry(unsigned int indv, bool GT, bool GQ, bool D
 	}
 }
 
+// Common QC consumers request GT alone. Decode the ordinary 8-bit, at most
+// diploid layout without rebuilding a list of requested fields for every sample.
+bool bcf_entry::try_parse_simple_GT_batch(bool kept_only)
+{
+    // A derived entry can override the public per-sample parser.
+    if (typeid(*this) != typeid(bcf_entry) ||
+        !fully_parsed || !parsed_FORMAT || GT_idx < 0 ||
+        static_cast<size_t>(GT_idx) >= FORMAT_types.size() ||
+        FORMAT_types[GT_idx] != 1 || parsed_GT.size() != N_indv)
+        return false;
+
+    const unsigned int width = FORMAT_sizes[GT_idx];
+    const size_t start = FORMAT_positions[GT_idx];
+    if ((width != 1 && width != 2) || FORMAT_skip[GT_idx] != width ||
+        start > line.size() || N_indv > (line.size()-start)/width ||
+        (!GENOTYPE.empty() && GENOTYPE.size() != N_indv) ||
+        (!PHASE.empty() && PHASE.size() != N_indv))
+        return false;
+
+    // Prove the whole remaining batch before changing cached genotype state.
+    // Wider integer encodings, polyploid records and reserved byte values keep
+    // the existing decoder, including its historical diagnostics and behavior.
+    bool pending = false;
+    for (unsigned int i=0; i<N_indv; ++i)
+    {
+        if (parsed_GT[i] || (kept_only && (!include_indv[i] || !include_genotype[i])))
+            continue;
+        pending = true;
+        for (unsigned int allele=0; allele<width; ++allele)
+        {
+            const unsigned char value = static_cast<unsigned char>(
+                line[start+size_t(i)*width+allele]);
+            if (value == 0x81) break; // Vector-end: later padding is not interpreted.
+            if (value > 0x80) return false;
+        }
+    }
+
+    // Public setters can populate every GT cache before ploidy is materialized.
+    // Preserve that state when the original per-sample loop would do no work.
+    if (!pending) return true;
+
+    ploidy.resize(N_indv);
+    if (GENOTYPE.empty()) GENOTYPE.resize(N_indv, make_pair(-1,-1));
+    for (unsigned int i=0; i<N_indv; ++i)
+    {
+        if (parsed_GT[i] || (kept_only && (!include_indv[i] || !include_genotype[i])))
+            continue;
+        const unsigned char *gt = reinterpret_cast<const unsigned char*>(
+            &line[start+size_t(i)*width]);
+        if (gt[0] == 0x81)
+        {
+            ploidy[i] = 0;
+            GENOTYPE[i] = make_pair(-2,-2);
+            // The legacy decoder leaves the cached phase alone for empty GTs.
+        }
+        else
+        {
+            if (PHASE.empty()) PHASE.resize(N_indv, '/');
+            const int first = gt[0] == 0x80 ? -1 : (int(gt[0]) >> 1)-1;
+            if (width == 1 || gt[1] == 0x81)
+            {
+                ploidy[i] = 1;
+                GENOTYPE[i] = make_pair(first,-2);
+                PHASE[i] = '|';
+            }
+            else
+            {
+                ploidy[i] = 2;
+                GENOTYPE[i] = make_pair(first,
+                    gt[1] == 0x80 ? -1 : (int(gt[1]) >> 1)-1);
+                PHASE[i] = gt[1] == 0x80 ? '/' : (gt[1] & 1 ? '|' : '/');
+            }
+        }
+        parsed_GT[i] = true;
+    }
+    return true;
+}
+
 void bcf_entry::parse_genotype_entries(bool GT, bool GQ, bool DP, bool FT)
 {
-	for (unsigned int ui=0; ui<N_indv; ui++)
+	unsigned int first = 0;
+	if (GT && !GQ && !DP && !FT && N_indv > 1)
+	{
+		// Initialize FORMAT through the original first-sample path, so malformed
+		// headers do not acquire extra warnings from a speculative fast path.
+		parse_genotype_entry(0, true);
+		if (try_parse_simple_GT_batch(false)) return;
+		first = 1;
+	}
+	for (unsigned int ui=first; ui<N_indv; ui++)
 		parse_genotype_entry(ui, GT, GQ, DP, FT);
+}
+
+void bcf_entry::parse_kept_genotype_entries(bool GT, bool GQ, bool DP, bool FT)
+{
+    unsigned int first = 0;
+    if (GT && !GQ && !DP && !FT && N_indv > 1)
+    {
+        // Match the legacy lazy initialization point: an excluded sample must
+        // neither acquire genotype state nor trigger a parsing diagnostic.
+        while (first < N_indv && (!include_indv[first] || !include_genotype[first]))
+            ++first;
+        if (first == N_indv) return;
+        parse_genotype_entry(first, true);
+        if (try_parse_simple_GT_batch(true)) return;
+        ++first;
+    }
+    for (unsigned int i=first; i<N_indv; ++i)
+        if (include_indv[i] && include_genotype[i])
+            parse_genotype_entry(i, GT, GQ, DP, FT);
 }
 
 void bcf_entry::read_indv_generic_entry(unsigned int indv, const string &FORMAT_id, string &out)

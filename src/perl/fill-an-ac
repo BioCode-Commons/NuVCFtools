@@ -53,6 +53,17 @@ sub fill_an_ac
     print $vcf->format_header();
     $vcf->recalc_ac_an(2);
 
+    # Duplicate sample names use last-value-wins hash semantics in the general
+    # parser. Only distinct columns can be counted directly from their text.
+    my $columns = $$vcf{columns};
+    my $distinct_samples = defined($columns) ? 1 : 0;
+    for (my $i=9; $distinct_samples && $i<@$columns; $i++)
+    {
+        # The existing header lookup contains the last index of each name.
+        my $last = $$vcf{has_column}{$$columns[$i]};
+        $distinct_samples = 0 unless defined($last) && $last==$i+1;
+    }
+
     NuOrderedWorkers::run(
         workers=>$$opts{workers} || 1,
         next=>NuOrderedWorkers::prepared_line_batches(sub { $vcf->next_line() }, sub { $vcf->prepare_data_columns($_[0],($$opts{workers} || 1)>1) }, $$opts{worker_batch_bytes} || 4194304),
@@ -61,10 +72,65 @@ sub fill_an_ac
         for my $item (@$batch) {
         my $prepared=NuOrderedWorkers::take_prepared_value($item);
         next unless defined $prepared;
+        my $filled = $distinct_samples ? fill_simple_genotypes($vcf,$prepared) : undef;
+        if ( defined $filled ) { print $filled; next; }
         my $rec=$vcf->next_prepared_hash($prepared,0,0,1);
         print $vcf->format_line($rec);
         }
         return;
     });
+}
+
+# Count common GT-only records without allocating and formatting a genotype
+# hash for each sample. Unusual fields retain the general parser's diagnostics
+# and formatting, including polyploid and noncanonical allele indices.
+sub fill_simple_genotypes
+{
+    my ($vcf,$prepared) = @_;
+    my $items = ref($prepared) ? $prepared : [split(/\t/,$prepared,-1)];
+    return undef unless @$items>9 && $$items[8] eq 'GT';
+    # Versioned parsers normalize noncanonical alleles; preserve that fallback.
+    return undef unless $$items[3] =~ /\A[ACGTN]+\z/
+        && $$items[4] =~ /\A(?:\.|[ACGTN]+(?:,[ACGTN]+)*)\z/;
+    my $tail = join("\t",@$items[9..$#$items]);
+    # Bound the regex work stack to 64 genotypes, even for very large cohorts.
+    # Each match consumes complete sample fields; a TAB must lead to another GT.
+    return undef if $tail eq '';
+    pos($tail) = 0;
+    while (pos($tail)<length($tail))
+    {
+        return undef unless $tail =~ /\G[01.](?:[|\/][01.])?(?:\t[01.](?:[|\/][01.])?){0,63}(?:\t(?=[01.])|\z)/gc;
+    }
+
+    # Empty INFO entries have parser warnings. Leave those records untouched
+    # here so the original path emits every diagnostic exactly once.
+    return undef if $$items[7] eq '' || $$items[7] =~ /(?:\A|;)\s*;/ || $$items[7] =~ /(?:\A|;)=/;
+    my %info;
+    for my $field (split(/;/,$$items[7]))
+    {
+        my ($key,$value) = split(/=/,$field);
+        return undef unless defined $key;
+        $info{$key} = defined($value) ? $value
+            : exists($$vcf{header}{INFO}{$key}) ? $$vcf{header}{INFO}{$key}{default} : undef;
+    }
+    my $an = $tail =~ tr/01/01/;
+    my $ac = $tail =~ tr/1/1/;
+    my @alt = split(/,/,$$items[4]);
+    my @counts = @alt==1 && $alt[0] eq '.' ? () : (0) x scalar(@alt);
+    $counts[0] = $ac if @counts || $ac;
+    $info{AN} = $an;
+    $info{AC} = @counts ? join(',',@counts) : '0';
+    my @info;
+    while (my ($key,$value) = each %info)
+    {
+        push @info, defined($value) ? "$key=$value" : $key ne '.' ? $key : ();
+    }
+
+    # Match the hash formatter's treatment of trailing ALT/FILTER delimiters.
+    my @site = @$items[0..7];
+    $site[4] = @alt ? join(',',@alt) : '.';
+    $site[6] = join(';',split(/;/,$site[6]));
+    $site[7] = join(';',sort @info);
+    return join("\t",@site,'GT',$tail)."\n";
 }
 

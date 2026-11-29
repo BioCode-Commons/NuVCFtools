@@ -33,6 +33,7 @@ public:
 	void error(string err_msg, double value1, double value2, int error_code=1);
 	void warning(string err_msg);
 	void one_off_warning(string err_msg);
+	void configure_warning_cache(const string &temporary_directory, const string &output_prefix);
 	static string int2str(int n);
 	static string longint2str(long int n);
 	static string dbl2str(double n, int prc);

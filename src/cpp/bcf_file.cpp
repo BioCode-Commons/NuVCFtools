@@ -1,3 +1,4 @@
+#include "bgzf_parallel.h"
 /*
  * bcf_file.cpp
  *
@@ -255,6 +256,9 @@ void bcf_file::print_bcf(const parameters &params)
 	}
 	else
 		out = bgzf_dopen(1, "w");
+
+	if (params.bcf_threads > 1 && bgzf_set_threads(out, params.bcf_threads) != 0)
+		LOG.error("Could not start requested BCF compression workers.", 12);
 
 	string header_str;
 	uint32_t len_text = 0;

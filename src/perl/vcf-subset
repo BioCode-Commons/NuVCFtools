@@ -8,6 +8,8 @@ use warnings;
 use Carp;
 use NuOrderedWorkers;
 use Vcf;
+use FindBin ();
+#line 11
 
 my $opts = parse_params();
 vcf_subset($opts);
@@ -117,12 +119,104 @@ sub check_columns
     return \@out;
 }
 
+
+# The native kernel handles canonical biallelic GT-only rows. Keep the original
+# reader, header formatter and record path for every unsupported case.
+sub native_options
+{
+    my ($opts,$vcf,$columns) = @_;
+    # Nondefault Perl IO layers may decode text or change legacy warnings.
+    return if ${^UNICODE} || exists($ENV{PERLIO}) || exists($ENV{PERL5OPT});
+    return if exists($ENV{NUVCF_SUBSET_NATIVE}) && !$ENV{NUVCF_SUBSET_NATIVE};
+    return if $$opts{private} || exists($$opts{types});
+    return if exists($$vcf{max_line_len}); # Keep line-skipping diagnostics on the legacy reader.
+    return unless $$vcf{version} =~ /^4\.[0123]$/;
+    return unless @$columns && @{$$vcf{columns}} > 9;
+    my (%seen,@selected,@defaults);
+    for my $column (@$columns) {
+        return if $seen{$column}++;
+        my $index=$$vcf{has_column}{$column}-1;
+        return if $index<9 || $index>=@{$$vcf{columns}};
+        push @selected,$index;
+    }
+    %seen=();
+    for my $column (@{$$vcf{columns}}) { return if $seen{$column}++; }
+    for my $key (keys %{$$vcf{header}{INFO}}) {
+        return unless $key =~ /^[A-Za-z0-9_.]+$/;
+        my $value=$$vcf{header}{INFO}{$key}{default};
+        return if defined($value) && $value ne '.';
+        push @defaults,$key if defined $value;
+    }
+    my $helper;
+    for my $path ("$FindBin::Bin/nuvcf-subset-native","$FindBin::RealBin/nuvcf-subset-native","$FindBin::RealBin/../cpp/nuvcf-subset-native") {
+        if (-x $path) { $helper=$path; last; }
+    }
+    return unless defined $helper;
+    return [$helper, scalar(@{$$vcf{columns}}),
+        map({ $_ ? 1 : 0 } @$opts{qw(trim_alts exclude_ref keep_uncalled replace_with_ref)}),
+        join(',',@defaults),join(',',@selected)];
+}
+
+sub native_batch
+{
+    my ($command,$batch) = @_;
+    my $input='';
+    for my $item (@$batch) {
+        return if ref($$item[1]) || !defined($$item[1]) || @$item>2;
+        return if length($input)+length($$item[1])+1 > 32*1024*1024;
+        $input .= $$item[1];
+        $input .= "\n" unless $$item[1] =~ /\n\z/;
+    }
+    # The helper reads this bounded request completely before replying, so the
+    # two pipes cannot block each other on a large response.
+    require IPC::Open2;
+    require Errno;
+    local ($!, $?);
+    local $.; # Keep legacy diagnostics attached to the original input handle.
+    local $SIG{PIPE}='IGNORE';
+    my ($reader,$writer,$pid,$response);
+    my $ok=eval {
+        $pid=IPC::Open2::open2($reader,$writer,@$command);
+        binmode($reader); binmode($writer);
+        print {$writer} $input or die "Native subset input: $!\n";
+        close($writer) or die "Native subset input close: $!\n";
+        # Bound the complete reply as well as the request. A malformed helper
+        # or output expansion must not allocate an unbounded Perl scalar.
+        $response='';
+        while (1) {
+            my $count=read($reader,my $chunk,65536);
+            die "Native subset output: $!\n" unless defined $count;
+            last unless $count;
+            die "Native subset reply exceeds batch limit\n"
+                if length($response)+$count > 64*1024*1024;
+            $response.=$chunk;
+        }
+        close($reader) or die "Native subset output close: $!\n";
+        my $status=NuOrderedWorkers::_wait($pid);
+        undef $pid;
+        $status==0;
+    };
+    # A missing/unavailable helper never changes the legacy command's result.
+    if (!$ok) {
+        close($writer) if defined($writer) && defined(fileno($writer));
+        close($reader) if defined($reader) && defined(fileno($reader));
+        eval { NuOrderedWorkers::_wait($pid) } if defined $pid;
+        return;
+    }
+    my @rows=split(/(?<=\n)/,$response);
+    return unless @rows==@$batch && !grep { !/^[NPD]/ } @rows;
+    return \@rows;
+}
+
+#line 120
 sub vcf_subset
 {
     my ($opts) = @_;
 
     my $vcf = $$opts{file} ? Vcf->new(file=>$$opts{file}) : Vcf->new(fh=>\*STDIN);
     $vcf->parse_header();
+    my $native_input_line=$.;
+#line 127
 
     my $AGtags;
     if ( $$opts{trim_alts} ) 
@@ -147,14 +241,49 @@ sub vcf_subset
     print $vcf->format_header($columns);
 
     my $check_private = $$opts{private};
+    my $native = native_options($opts,$vcf,$columns);
+    my $batch_bytes = $$opts{worker_batch_bytes} || 4194304;
+    # Keep exceptional structural checks in the parent reader. They carry
+    # state, such as the one-time warning about trailing tab characters.
+    my $quiet_prepare=$native ? sub {
+        return $_[0] if !ref($_[0]) &&
+            ($_[0] =~ tr/	/	/) == @{$$vcf{columns}}-1 &&
+            substr($_[0],0,1) ne '#' && substr($_[0],-3) !~ /\t(?:\r?\n)?\z/;
+        return;
+    } : undef;
     NuOrderedWorkers::run(
         workers=>$$opts{workers} || 1,
-        next=>NuOrderedWorkers::prepared_line_batches(sub { $vcf->next_line() }, sub { $vcf->prepare_data_columns($_[0],($$opts{workers} || 1)>1) }, $$opts{worker_batch_bytes} || 4194304),
+        next=>NuOrderedWorkers::prepared_line_batches(
+        sub { $vcf->next_line() },
+        sub {
+            return $_[0] if $native && !ref($_[0]) &&
+                ($_[0] =~ tr/	/	/) == @{$$vcf{columns}}-1 &&
+                substr($_[0],0,1) ne '#' && substr($_[0],-3) !~ /\t(?:\r?\n)?\z/;
+#line 152
+            my $prepared=$vcf->prepare_data_columns($_[0],($$opts{workers} || 1)>1);
+            # An array distinguishes checked columns from raw native input.
+            # In particular, do not split away a checked trailing empty field.
+            return $native && !ref($prepared) ? [split(/\t/,$prepared,-1)] : $prepared;
+        }, $native && $batch_bytes>4194304 ? 4194304 : $batch_bytes, undef, $native, $quiet_prepare),
         work=>sub {
         my ($batch)=@_;
+        my $native_rows=$native ? native_batch($native,$batch) : undef;
+        my $native_index=0;
         for my $item (@$batch) {
+        # A serial batch reads ahead. Keep diagnostic line numbers attached to
+        # this record, as in the original one-record serial reader.
+        local $.;
+        $.=$native_input_line+$$item[0]+1 if $native && ($$opts{workers} || 1)==1;
         my $prepared=NuOrderedWorkers::take_prepared_value($item);
+        my $native_row=defined($native_rows) ? $$native_rows[$native_index] : undef;
+        $native_index++;
         next unless defined $prepared;
+        if (defined $native_row && substr($native_row,0,1) ne 'P') {
+            print substr($native_row,1) if substr($native_row,0,1) eq 'N';
+            next;
+        }
+        $prepared=$vcf->prepare_data_columns($prepared,0) if $native && !ref($prepared);
+#line 158
         my $x=$vcf->next_prepared_hash($prepared,0,0,1);
         my $site_has_call   = 0;
         my $site_has_nonref = 0;

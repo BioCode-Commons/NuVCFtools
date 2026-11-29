@@ -7,6 +7,22 @@
  */
 
 #include "output_log.h"
+#include "warning_cache.h"
+#include <cstring>
+#include <mutex>
+
+namespace {
+struct warning_history {
+	std::mutex mutex;
+	warning_cache cache;
+};
+warning_history &shared_warning_history()
+{
+	static warning_history history;
+	return history;
+}
+}
+
 
 output_log::output_log()
 {
@@ -68,12 +84,37 @@ void output_log::warning(string err_msg)
 
 void output_log::one_off_warning(string err_msg)
 {
-	static set<string> previous_warnings;
-	if (previous_warnings.find(err_msg) == previous_warnings.end())
+	const char *failure = NULL;
+	int system_error = 0;
 	{
-		printLOG(err_msg + "\n");
-		previous_warnings.insert(err_msg);
+		warning_history &history = shared_warning_history();
+		std::lock_guard<std::mutex> guard(history.mutex);
+		try {
+			if (!history.cache.contains(err_msg)) {
+				// Preserve lookup, print, then remember, including on spill failure.
+				printLOG(err_msg + "\n");
+				history.cache.remember(err_msg);
+			}
+		} catch (const warning_cache_failure &e) {
+			failure = e.what();
+			system_error = e.system_error();
+		}
 	}
+	// LOG.error exits the process. Release the cache lock before fatal reporting
+	// and atexit cleanup; never fall back to an unlimited in-memory warning set.
+	if (failure != NULL) {
+		string message = "Cannot retain exact warning history within its memory limit: ";
+		message += failure;
+		if (system_error != 0) message += string(": ") + std::strerror(system_error);
+		error(message);
+	}
+}
+
+void output_log::configure_warning_cache(const string &temporary_directory, const string &output_prefix)
+{
+	warning_history &history = shared_warning_history();
+	std::lock_guard<std::mutex> guard(history.mutex);
+	history.cache.configure(temporary_directory, output_prefix);
 }
 
 string output_log::int2str(int n)

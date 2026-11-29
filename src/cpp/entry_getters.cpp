@@ -385,6 +385,139 @@ unsigned int entry::get_N_chr() const
 	return out;
 }
 
+namespace
+{
+struct biallelic_count_result
+{
+ int reference, alternate, other;
+};
+
+// GCC 8 and later include OS vector-state support in CPU feature checks.
+#if defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 8
+#define NUVCFTOOLS_GCC_COUNT_KERNELS 1
+#endif
+#if defined(NUVCFTOOLS_GCC_COUNT_KERNELS) && (defined(__i386__) || defined(__x86_64__))
+#define NUVCFTOOLS_X86_COUNT_KERNELS 1
+#endif
+
+// Typed member access lets the compiler handle std::pair layout correctly.
+// All kernels use the same bounded integer reduction; no floating point or
+// reinterpretation of genotype storage is involved.
+#if defined(NUVCFTOOLS_GCC_COUNT_KERNELS)
+__attribute__((always_inline))
+#endif
+inline biallelic_count_result count_biallelic_loop(const pair<int, int> *calls, unsigned int n)
+{
+ biallelic_count_result result = {0, 0, 0};
+ for (unsigned int i=0; i<n; ++i)
+ {
+  result.reference += (calls[i].first == 0) + (calls[i].second == 0);
+  result.alternate += (calls[i].first == 1) + (calls[i].second == 1);
+  result.other |= calls[i].first > 1;
+  result.other |= calls[i].second > 1;
+ }
+ return result;
+}
+
+#if defined(NUVCFTOOLS_GCC_COUNT_KERNELS)
+__attribute__((optimize("no-tree-vectorize", "no-tree-slp-vectorize")))
+#endif
+biallelic_count_result count_biallelic_scalar(const pair<int, int> *calls, unsigned int n)
+{
+ return count_biallelic_loop(calls, n);
+}
+
+#if defined(NUVCFTOOLS_X86_COUNT_KERNELS)
+// Optimization and ISA selection are local to these integer-only kernels.
+// The rest of the binary keeps its portable compiler flags.
+__attribute__((target("sse2"), optimize("O3")))
+biallelic_count_result count_biallelic_sse2(const pair<int, int> *calls, unsigned int n)
+{
+ return count_biallelic_loop(calls, n);
+}
+__attribute__((target("avx2"), optimize("O3")))
+biallelic_count_result count_biallelic_avx2(const pair<int, int> *calls, unsigned int n)
+{
+ return count_biallelic_loop(calls, n);
+}
+#endif
+
+typedef biallelic_count_result (*biallelic_count_kernel)(const pair<int, int> *, unsigned int);
+
+biallelic_count_kernel select_biallelic_count_kernel()
+{
+#if defined(NUVCFTOOLS_X86_COUNT_KERNELS)
+ __builtin_cpu_init();
+ if (__builtin_cpu_supports("avx2")) return count_biallelic_avx2;
+ if (__builtin_cpu_supports("sse2")) return count_biallelic_sse2;
+#endif
+ return count_biallelic_scalar;
+}
+}
+
+namespace
+{
+struct diploid_count_result
+{
+	int reference, alternate;
+	unsigned int hom_reference, heterozygous, hom_alternate;
+	int unsupported;
+};
+
+#if defined(NUVCFTOOLS_GCC_COUNT_KERNELS)
+__attribute__((always_inline))
+#endif
+inline diploid_count_result count_diploid_loop(const pair<int, int> *calls, const int *ploidy, unsigned int n)
+{
+	diploid_count_result result = {0, 0, 0, 0, 0, 0};
+	for (unsigned int i=0; i<n; ++i)
+	{
+		const int first = calls[i].first, second = calls[i].second;
+		result.reference += (first == 0) + (second == 0);
+		result.alternate += (first == 1) + (second == 1);
+		result.hom_reference += (first == 0) & (second == 0);
+		result.hom_alternate += (first == 1) & (second == 1);
+		result.heterozygous += (first >= 0) & (second >= 0) & (first != second);
+		result.unsupported |= (first > 1) | (second > 1) | (ploidy[i] != 2);
+	}
+	return result;
+}
+
+#if defined(NUVCFTOOLS_GCC_COUNT_KERNELS)
+__attribute__((optimize("no-tree-vectorize", "no-tree-slp-vectorize")))
+#endif
+diploid_count_result count_diploid_scalar(const pair<int, int> *calls, const int *ploidy, unsigned int n)
+{
+	return count_diploid_loop(calls, ploidy, n);
+}
+
+#if defined(NUVCFTOOLS_X86_COUNT_KERNELS)
+// Use the same runtime-checked, typed integer-kernel pattern as allele counts.
+__attribute__((target("sse2"), optimize("O3")))
+diploid_count_result count_diploid_sse2(const pair<int, int> *calls, const int *ploidy, unsigned int n)
+{
+	return count_diploid_loop(calls, ploidy, n);
+}
+__attribute__((target("avx2"), optimize("O3")))
+diploid_count_result count_diploid_avx2(const pair<int, int> *calls, const int *ploidy, unsigned int n)
+{
+	return count_diploid_loop(calls, ploidy, n);
+}
+#endif
+
+typedef diploid_count_result (*diploid_count_kernel)(const pair<int, int> *, const int *, unsigned int);
+
+diploid_count_kernel select_diploid_count_kernel()
+{
+#if defined(NUVCFTOOLS_X86_COUNT_KERNELS)
+	__builtin_cpu_init();
+	if (__builtin_cpu_supports("avx2")) return count_diploid_avx2;
+	if (__builtin_cpu_supports("sse2")) return count_diploid_sse2;
+#endif
+	return count_diploid_scalar;
+}
+}
+
 // Return the frequency (counts) of each allele.
 void entry::get_allele_counts(vector<int> &out, unsigned int &N_non_missing_chr_out) const
 {
@@ -398,6 +531,29 @@ void entry::get_allele_counts(vector<int> &out, unsigned int &N_non_missing_chr_
 	out.assign(get_N_alleles(), 0);
 	vector<int> &allele_counts = out; // Count directly into the caller-owned buffer.
 	N_non_missing_chr_out = 0;
+
+	// Unfiltered biallelic rows need only two integer totals. Keep external
+	// masks, unparsed calls and unusual allele IDs on the original path.
+	if (allele_counts.size() == 2 && N_indv <= static_cast<unsigned int>(numeric_limits<int>::max()/2) &&
+		include_indv.size() == N_indv && include_genotype.size() == N_indv &&
+		parsed_GT.size() == N_indv && GENOTYPE.size() == N_indv &&
+		find(include_indv.begin(), include_indv.end(), false) == include_indv.end() &&
+		find(include_genotype.begin(), include_genotype.end(), false) == include_genotype.end() &&
+		find(parsed_GT.begin(), parsed_GT.end(), false) == parsed_GT.end())
+	{
+		// C++11 initializes this shared dispatch pointer once, safely across workers.
+		static const biallelic_count_kernel count = select_biallelic_count_kernel();
+		const biallelic_count_result totals = count(GENOTYPE.data(), N_indv);
+		// Delay output updates until validation succeeds. The bound above also
+		// keeps all local sums within int, matching the output counter type.
+		if (!totals.other)
+		{
+			allele_counts[0] = totals.reference;
+			allele_counts[1] = totals.alternate;
+			N_non_missing_chr_out = totals.reference + totals.alternate;
+			return;
+		}
+	}
 
 	for (unsigned int ui=0; ui<N_indv; ui++)
 	{
@@ -419,6 +575,37 @@ void entry::get_allele_counts(vector<int> &out, unsigned int &N_non_missing_chr_
 			}
 		}
 	}
+}
+
+// HWE needs diploidy, allele counts and complete-genotype counts together.
+// Fuse their integer scans for fully parsed, unfiltered biallelic records.
+// Unsupported states retain the original checks and diagnostic order.
+bool entry::try_get_biallelic_diploid_counts(vector<int> &allele_counts, unsigned int &non_missing,
+	unsigned int &hom_reference, unsigned int &heterozygous, unsigned int &hom_alternate) const
+{
+	if (!parsed_ALT || ALT.size() != 1 ||
+		N_indv > static_cast<unsigned int>(numeric_limits<int>::max()/2) ||
+		include_indv.size() != N_indv || include_genotype.size() != N_indv ||
+		parsed_GT.size() != N_indv || GENOTYPE.size() != N_indv || ploidy.size() != N_indv ||
+		find(include_indv.begin(), include_indv.end(), false) != include_indv.end() ||
+		find(include_genotype.begin(), include_genotype.end(), false) != include_genotype.end() ||
+		find(parsed_GT.begin(), parsed_GT.end(), false) != parsed_GT.end())
+		return false;
+
+	static const diploid_count_kernel count = select_diploid_count_kernel();
+	const diploid_count_result totals = count(GENOTYPE.data(), ploidy.data(), N_indv);
+	if (totals.unsupported) return false;
+
+	// Partial missing calls contribute known alleles, but no complete genotype.
+	// The sample bound keeps both allele totals and their sum within int.
+	allele_counts.assign(2, 0);
+	allele_counts[0] = totals.reference;
+	allele_counts[1] = totals.alternate;
+	non_missing = totals.reference + totals.alternate;
+	hom_reference = totals.hom_reference;
+	heterozygous = totals.heterozygous;
+	hom_alternate = totals.hom_alternate;
+	return true;
 }
 
 void entry::get_genotype_counts(const vector<bool> &include_indv, const vector<bool> &include_genotype, unsigned int &out_N_hom1, unsigned int &out_N_het, unsigned int &out_N_hom2) const

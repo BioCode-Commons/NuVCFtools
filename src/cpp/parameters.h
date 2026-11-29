@@ -76,6 +76,9 @@ public:
 	bool invert_mask;
 	bool keep_only_indels;
 	int ld_threads;
+	int bcf_threads; // total budget: caller plus compression workers
+	int hwe_threads; // total budget: caller plus input and HWE workers
+	int stats_threads; // total budget: caller plus input and statistics workers
 	int ld_bp_window_size;
 	int ld_snp_window_size;
 	int ld_bp_window_min;
