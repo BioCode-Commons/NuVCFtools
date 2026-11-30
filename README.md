@@ -37,6 +37,21 @@ cd NuVCFtools
 make
 ```
 
+### Optional input decompression backend
+
+The default build uses system zlib. For faster regular-file VCF.gz input, an optional native zlib-ng build can be selected at configure time:
+
+```sh
+./configure --with-zlib-ng \
+    ZLIB_NG_CFLAGS="-I/path/to/zlib-ng/include" \
+    ZLIB_NG_LIBS="/path/to/zlib-ng/lib/libz-ng.a"
+make
+```
+
+Use the native zlib-ng API, with gzip file support enabled; the zlib-compatible API is not supported by this option. The input bridge has been tested with zlib-ng 2.3.3. System zlib remains required and continues to encode compressed output, preserving its existing bytes. Do not replace the system zlib link globally to enable this backend.
+
+The configure output identifies the optional input library. The existing runtime zlib diagnostic still identifies the system library used for output and fallback. The optional reader handles regular files; stdin retains the original reader. Unsupported or failed accelerated reads replay through system zlib. BGZF parallel reading still performs complete validation before publishing accelerated input.
+
 ### 2. Calculate allele frequencies
 
 Run the compiled executable on the [included example VCF](examples/valid-4.1.vcf).
@@ -71,11 +86,15 @@ Select the input with `--vcf FILE`, `--gzvcf FILE` or `--bcf FILE`. Use `--out P
 ./src/cpp/vcftools --gzvcf input.vcf.gz --recode-bcf --recode-INFO-all --bcf-threads 16 --out result
 ```
 
-For unchanged regular VCF files compressed as BGZF and budgets of at least eight threads, these paths can decode input blocks in parallel. A complete validation pass precedes accelerated reading; its cost is part of processing the file. Ordinary gzip, streams and unsupported or damaged BGZF inputs retain the original reader. A `.gz` suffix alone does not identify BGZF.
+For unchanged regular VCF files compressed as BGZF and budgets of at least eight threads, these paths can decode input blocks in parallel. A complete validation pass precedes accelerated reading; its cost is part of processing the file. After validation, any extra task storage is released before the smaller input pool starts. Ordinary gzip, streams and unsupported or damaged BGZF inputs retain serial reading. The optional input backend described above can accelerate regular gzip files; failed reads retain system-zlib replay. A `.gz` suffix alone does not identify BGZF.
 
-The statistics option covers `--freq`, `--freq2`, `--counts`, `--counts2`, `--missing-indv`, `--missing-site`, `--site-pi`, `--depth`, `--site-depth`, `--site-mean-depth`, and site/window Fst. Eligible records use bounded worker queues for raw integer counts or DP extraction. Population counts respect sample selection. Workers can also prepare complete statistics records after proving that every site filter is inactive and the row needs no diagnostic. Per-record arithmetic and cross-record reductions retain their original evaluation order; unsupported records retain the general parser.
+The statistics option covers `--freq`, `--freq2`, `--counts`, `--counts2`, `--missing-indv`, `--missing-site`, `--site-pi`, `--depth`, `--site-depth`, `--site-mean-depth`, and site/window Fst. Eligible records use bounded worker queues for raw integer counts or DP extraction. Population counts respect sample selection. Workers can also prepare complete statistics records after proving that every site filter is inactive and the row needs no diagnostic. Per-record arithmetic retains the existing operations. Cross-record floating-point reductions keep their original order except for the proven exact integer depth batches described below; unsupported records retain the general parser.
+
+For eligible unfiltered VCF records, `--site-depth` and `--site-mean-depth` accumulate depth totals directly during decoding, avoiding a per-record DP array. For `--depth`, workers can accumulate bounded batches of nonnegative integer depths. A batch merges only after proving that every included sample's cumulative sum remains exactly representable in `double` and its count fits the original integer type. Otherwise, its records replay in their original order. Unsupported records retain the ordered parser fallback. Per-site queues can reuse bounded row buffers; individual-depth batch reductions retain their producer buffer.
 
 For `--missing-site` with only `--minGQ`, `--minDP`, and/or `--maxDP` genotype filters, eligible VCF records can combine filtering and missingness counting in the same worker pass. Other active site filters and unsupported record shapes retain the original ordered parser.
+
+Eligible VCF DP/GQ prefix scans use SSE2 when the compiler enables it. Common DP field positions use delimiter masks to locate the value directly; other layouts and targets retain the bounded generic scanner.
 
 Common 8-bit haploid/diploid BCF genotypes also use a shared batch decoder for statistics. This improves serial decoding; BCF statistics do not gain record-processing workers from this shortcut.
 
@@ -118,7 +137,8 @@ These changes extend the earlier worker, interval, multi-file, LD, relatedness a
 | --- | --- |
 | Shared native VCF parsing and allele counts | Avoid repeated field parsing and unnecessary FORMAT allocations; validate canonical GT fields with runtime-selected SSE2/AVX2 kernels where supported, with a scalar fallback. |
 | Frequency, missingness, diversity and Fst | Count eligible raw GT fields directly and precompute integer results in an ordered worker queue. Complete-call missingness avoids repeated sample-array updates; Fst keeps floating-point reductions in their original order. |
-| Depth statistics | Extract DP spans without allocating a string per sample; use a bounded worker queue and preserve per-sample accumulation order. |
+| Depth statistics | Scan only the needed FORMAT prefix and skip unused sample fields without allocating strings. Prepare eligible per-site results in a bounded worker queue; preserve integer operations, floating-point order and serial fallbacks. |
+| Compressed VCF input | Optionally use native zlib-ng for reading while system zlib retains compressed output. Validate BGZF members individually and dispatch them in fixed-size batches to reduce queue overhead. |
 | HWE | Count eligible raw genotypes directly, store only reachable parity states, and use a bounded ordered worker queue. An exact-type ownership check avoids repeated parser-state scans without trusting externally modified or derived entries. |
 | BCF output | Encode eligible GT fields directly, reuse metadata lookups within each record, compress blocks in parallel, and share the thread budget with the optional BGZF reader. |
 | Haplotype counts | Flush the final interval while its entry object is still alive. |

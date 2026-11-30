@@ -1,5 +1,7 @@
 #include "bgzf_parallel.h"
 #include "bgzf_input.h"
+#include "optional_zlib_ng.h"
+#include <limits>
 #include <algorithm>
 #include <cerrno>
 #include <unistd.h>
@@ -34,6 +36,7 @@ bool separate_output(const std::string &input, const std::string &output, bool o
 vcf_file::vcf_file(const parameters &p, bool diff)
 {
 	parallel_input = NULL;
+	native_input = NULL;
 	if (!diff)
 	{
 		filename = p.vcf_filename;
@@ -289,10 +292,17 @@ void vcf_file::open_gz()
 			LOG.printLOG("Versions of zlib >= 1.2.4 will be *much* faster when reading zipped VCF files.\n");
 		#endif
 	#endif
+	// Only regular files get the optional reader. Keep the original gzip
+	// handle for replay, and retain its behavior for stdin and setup failures.
+	const int saved_errno = errno;
+	if (!stream) native_input = native_gzip_open(filename.c_str(), gzMAX_LINE_LEN);
+	errno = saved_errno;
 }
 
 void vcf_file::close()
 {
+	native_gzip_close(native_input);
+	native_input = NULL;
 	delete parallel_input;
 	parallel_input = NULL;
 	if (compressed)
@@ -307,8 +317,12 @@ bool vcf_file::eof()
 	bool out;
 	if (!compressed)
 		out = file_in->eof();
+	else if (parallel_input)
+		out = parallel_input->eof();
+	else if (native_input)
+		out = native_gzip_eof(native_input);
 	else
-		out = parallel_input ? parallel_input->eof() : gzeof(gzfile_in);	// Returns 1 when EOF has previously been detected reading the given input stream, otherwise zero.
+		out = gzeof(gzfile_in);
 	return out;
 }
 
@@ -368,6 +382,30 @@ void vcf_file::read_line(vector<char> &out)
 		gzseek(gzfile_in, start, SEEK_SET);
 	}
 
+	if (compressed)
+	{
+		out.clear();
+		for (;;)
+		{
+			if (read_gz_chunk() == NULL) return;
+			// Match the string reader's C-string semantics, including embedded
+			// NULs, without copying the assembled row through another string.
+			const size_t length = strlen(gz_readbuffer);
+			out.insert(out.end(), gz_readbuffer, gz_readbuffer+length);
+			if (length != gzMAX_LINE_LEN-1 || gz_readbuffer[gzMAX_LINE_LEN-2] == '\n')
+				break;
+		}
+		// A failed read above intentionally returns before trimming a partial
+		// row, just as read_line(string&) does.
+		while (!out.empty())
+		{
+			const char last = out.back();
+			if (last != ' ' && last != '\t' && last != '\n' && last != '\r') break;
+			out.pop_back();
+		}
+		return;
+	}
+
 	static string tmp;
 	tmp="";
 	out.resize(0);
@@ -377,22 +415,38 @@ void vcf_file::read_line(vector<char> &out)
 
 char *vcf_file::read_gz_chunk()
 {
-	if (!parallel_input) return gzgets(gzfile_in, gz_readbuffer, gzMAX_LINE_LEN);
-	const z_off_t start = parallel_input->tell();
-	const int saved_errno = errno;
-	char *result = NULL;
-	if (parallel_input->gets(gz_readbuffer, gzMAX_LINE_LEN, result))
+	if (parallel_input)
 	{
+		const z_off_t start = parallel_input->tell();
+		const int saved_errno = errno;
+		char *result = NULL;
+		if (parallel_input->gets(gz_readbuffer, gzMAX_LINE_LEN, result))
+		{
+			errno = saved_errno;
+			return result;
+		}
+		// Replay the entire unpublished read using the original gzip stream.
+		// Do not reopen at the member where speculative reading stopped.
+		delete parallel_input;
+		parallel_input = NULL;
 		errno = saved_errno;
-		return result;
+		gzseek(gzfile_in, start, SEEK_SET);
 	}
-	// Replay the entire unpublished read using the original gzip stream. Its
-	// buffered bytes and concatenation behavior must not be replaced by opening
-	// a new gzip reader at the member where speculative reading stopped.
-	delete parallel_input;
-	parallel_input = NULL;
-	errno = saved_errno;
-	gzseek(gzfile_in, start, SEEK_SET);
+	if (native_input)
+	{
+		const std::int64_t start = native_gzip_tell(native_input);
+		const int saved_errno = errno;
+		char *result = native_gzip_gets(native_input, gz_readbuffer, gzMAX_LINE_LEN);
+		if (native_gzip_error(native_input) == Z_OK ||
+			start < 0 || start > std::numeric_limits<z_off_t>::max())
+			return result;
+		// Let system zlib handle a failing call, including its partial-read
+		// and truncated-member behavior. No bytes from this call were published.
+		native_gzip_close(native_input);
+		native_input = NULL;
+		errno = saved_errno;
+		gzseek(gzfile_in, static_cast<z_off_t>(start), SEEK_SET);
+	}
 	return gzgets(gzfile_in, gz_readbuffer, gzMAX_LINE_LEN);
 }
 
@@ -401,12 +455,33 @@ int vcf_file::enable_parallel_input(int thread_budget, const string &output_path
 	if (!compressed || stream || thread_budget < 8 || parallel_input) return 0;
 	const int saved_errno = errno;
 	int error = Z_OK, reserved = 0;
-	gzerror(gzfile_in, &error);
-	if (error == Z_OK && !gzeof(gzfile_in) && separate_output(filename, output_path, output_stream))
+	std::int64_t offset;
+	bool at_end;
+	if (native_input)
+	{
+		error = native_gzip_error(native_input);
+		offset = native_gzip_tell(native_input);
+		at_end = native_gzip_eof(native_input);
+	}
+	else
+	{
+		gzerror(gzfile_in, &error);
+		offset = gztell(gzfile_in);
+		at_end = gzeof(gzfile_in);
+	}
+	if (error == Z_OK && !at_end && offset >= 0 &&
+		offset <= std::numeric_limits<z_off_t>::max() &&
+		separate_output(filename, output_path, output_stream))
 	{
 		const int readers = std::min(7, thread_budget/2-1);
-		parallel_input = parallel_bgzf_input::open_validated(filename, gztell(gzfile_in), readers, thread_budget-1);
-		if (parallel_input) reserved = readers;
+		parallel_input = parallel_bgzf_input::open_validated(filename, static_cast<z_off_t>(offset),
+			readers, thread_budget-1);
+		if (parallel_input)
+		{
+			native_gzip_close(native_input);
+			native_input = NULL;
+			reserved = readers;
+		}
 	}
 	errno = saved_errno;
 	return reserved;

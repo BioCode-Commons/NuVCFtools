@@ -15,6 +15,8 @@ AM_INIT_AUTOMAKE([foreign])
 AC_PROG_CXX
 AC_PROG_CC
 AC_PROG_CPP
+AM_PROG_AR
+AC_PROG_RANLIB
 
 # The ordered LD workers require C++11 threads. Fail during configure if the
 # compiler/runtime cannot provide them, rather than silently ignoring the option.
@@ -51,6 +53,66 @@ AC_SUBST([PMDIR])
 
 # Checks for libraries.
 PKG_CHECK_MODULES([ZLIB], [zlib])
+
+# Optional native zlib-ng is confined to the input bridge. Keep system zlib
+# linked independently so compressed output retains its original bytes.
+AC_ARG_WITH([zlib-ng],
+    AS_HELP_STRING([--with-zlib-ng], [enable native zlib-ng input (set ZLIB_NG_CFLAGS and ZLIB_NG_LIBS)]),
+    [], [with_zlib_ng=no])
+AC_ARG_VAR([ZLIB_NG_CFLAGS], [native zlib-ng header flags, for example -I/prefix/include])
+AC_ARG_VAR([ZLIB_NG_LIBS], [native zlib-ng link flags, for example /prefix/lib/libz-ng.a])
+AS_IF([test "x$with_zlib_ng" != "xno"], [
+    AS_IF([test "x$with_zlib_ng" != "xyes"],
+        [AC_MSG_ERROR([Use --with-zlib-ng with ZLIB_NG_CFLAGS and ZLIB_NG_LIBS, not a prefix argument])])
+    AS_IF([test -z "$ZLIB_NG_LIBS"], [ZLIB_NG_LIBS="-lz-ng"])
+    ng_saved_CPPFLAGS="$CPPFLAGS"
+    ng_saved_LIBS="$LIBS"
+    CPPFLAGS="$CPPFLAGS $ZLIB_NG_CFLAGS"
+    LIBS="$ZLIB_NG_LIBS $LIBS"
+    AC_MSG_CHECKING([for native zlib-ng input APIs])
+    AC_LINK_IFELSE([AC_LANG_PROGRAM([[#define WITH_GZFILEOP
+#include <zlib-ng.h>]], [[
+        zng_stream stream = {0};
+        if (zng_inflateInit2(&stream, 31) == Z_OK) {
+            zng_inflateReset(&stream);
+            zng_inflate(&stream, Z_FINISH);
+            zng_inflateEnd(&stream);
+        }
+        gzFile file = zng_gzopen("", "rb");
+        if (file) {
+            char buffer[2];
+            int32_t error;
+            zng_gzbuffer(file, 1024);
+            zng_gzgets(file, buffer, 2);
+            zng_gztell(file);
+            zng_gzeof(file);
+            zng_gzerror(file, &error);
+            zng_gzclose(file);
+        }
+        return zlibng_version() == 0;
+    ]])], [AC_MSG_RESULT([yes])],
+        [AC_MSG_FAILURE([Native zlib-ng with gzip file APIs is required for --with-zlib-ng])])
+    AC_RUN_IFELSE([AC_LANG_PROGRAM([[#include <stdio.h>
+#include <zlib-ng.h>]], [[
+        FILE *version = fopen("conftest.ng-version", "w");
+        if (!version) return 1;
+        fputs(zlibng_version(), version);
+        return fclose(version) != 0;
+    ]])], [ng_version=`cat conftest.ng-version`],
+        [ng_version="unknown (version probe did not run)"],
+        [ng_version="cross-compiled (query zlibng_version at runtime)"])
+    rm -f conftest.ng-version
+    CPPFLAGS="$ng_saved_CPPFLAGS"
+    LIBS="$ng_saved_LIBS"
+    AC_DEFINE([HAVE_ZLIB_NG], [1], [Use native zlib-ng for optional input acceleration])
+    AC_MSG_NOTICE([Input backend: native zlib-ng $ng_version; system zlib retains all output])
+], [
+    ZLIB_NG_CFLAGS=""
+    ZLIB_NG_LIBS=""
+    AC_MSG_NOTICE([Input backend: system zlib])
+])
+AC_SUBST([ZLIB_NG_CFLAGS])
+AC_SUBST([ZLIB_NG_LIBS])
 
 # Checks for header files.
 AC_CHECK_HEADERS([arpa/inet.h fcntl.h limits.h netdb.h stdint.h stdlib.h string.h sys/socket.h unistd.h])

@@ -8,12 +8,14 @@
 
 Makefile.in
 /aclocal.m4
+/ar-lib
 /autom4te.cache
 /compile
 /config.guess
 /config.h.in*
 /config.sub
 /configure
+/configure~
 /depcomp
 /install-sh
 /ltmain.sh
@@ -32,6 +34,7 @@ Makefile
 
 # created by make
 
+/src/cpp/libvcf_input_ng.a
 *.la
 *.lo
 *.o

@@ -6,8 +6,14 @@ nuvcf_validator_native_SOURCES = nuvcf_validator_native.cpp
 nuvcf_validator_native_CXXFLAGS = $(AM_CXXFLAGS) -pthread
 nuvcf_validator_native_LDFLAGS = -pthread
 
+# Compile native input in isolation: even a prefix containing compatibility
+# zlib headers must not change the headers seen by the existing writers.
+noinst_LIBRARIES = libvcf_input_ng.a
+libvcf_input_ng_a_SOURCES = optional_zlib_ng.cpp optional_zlib_ng.h
+libvcf_input_ng_a_CPPFLAGS = $(ZLIB_NG_CFLAGS)
+
 vcftools_CPPFLAGS = $(ZLIB_CFLAGS)
-vcftools_LDADD = $(ZLIB_LIBS)
+vcftools_LDADD = libvcf_input_ng.a $(ZLIB_NG_LIBS) $(ZLIB_LIBS)
 vcftools_CXXFLAGS = $(AM_CXXFLAGS) -pthread
 vcftools_LDFLAGS = -pthread
 
@@ -23,6 +29,8 @@ vcftools_SOURCES = \
 	bgzf_parallel.h \
 	bgzf_input.cpp \
 	bgzf_input.h \
+	format_scan.h \
+	depth_scan.h \
 	depth_parallel.cpp \
 	depth_parallel.h \
 	dgeev.cpp \

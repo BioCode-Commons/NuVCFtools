@@ -7,6 +7,8 @@
  */
 
 #include "vcf_entry.h"
+#include "depth_scan.h"
+#include "format_scan.h"
 #include "depth_parallel.h"
 #include <climits>
 #include "hwe_parallel.h"
@@ -1269,73 +1271,12 @@ void vcf_entry::read_indv_generic_entry(unsigned int indv, const string &FORMAT_
 bool vcf_entry::probe_depth_raw_record(const char *row, size_t size,
  unsigned int samples, depth_raw_values &result)
 {
- if (!samples || size < samples) return false;
- const char *end = row + size;
- const char *format = row;
- for (unsigned int i=0; i<8; ++i)
- {
-  const char *tab = static_cast<const char *>(memchr(format, '\t', end-format));
-  if (!tab) return false;
-  format = tab+1;
- }
- const char *format_end = static_cast<const char *>(memchr(format, '\t', end-format));
- if (!format_end) return false;
- int dp_index = -1;
- unsigned int field = 0;
- for (const char *token = format; token <= format_end; ++field)
- {
-  const char *colon = static_cast<const char *>(memchr(token, ':', format_end-token));
-  const char *token_end = colon ? colon : format_end;
-  if (token_end-token == 2 && token[0] == 'D' && token[1] == 'P')
-  {
-   // Duplicate FORMAT keys have legacy map semantics; defer those rows.
-   if (dp_index >= 0) return false;
-   dp_index = static_cast<int>(field);
-  }
-  if (!colon) break;
-  token = colon+1;
- }
+ vcf_depth_scan::reader reader;
+ if (!reader.reset(row, size, samples)) return false;
  result.values.resize(samples);
- result.samples_offset = format_end+1-row;
- const char *sample = format_end+1;
+ result.samples_offset = reader.samples_offset();
  for (unsigned int i=0; i<samples; ++i)
- {
-  const char *tab = static_cast<const char *>(memchr(sample, '\t', end-sample));
-  const char *sample_end = tab ? tab : end;
-  if ((i+1 < samples) != (tab != NULL)) return false;
-  int value = -1;
-  if (dp_index >= 0)
-  {
-   const char *token = sample;
-   int column = 0;
-   while (column < dp_index)
-   {
-    const char *colon = static_cast<const char *>(memchr(token, ':', sample_end-token));
-    if (!colon) break;
-    token = colon+1;
-    ++column;
-   }
-   if (column == dp_index)
-   {
-    const char *colon = static_cast<const char *>(memchr(token, ':', sample_end-token));
-    const char *token_end = colon ? colon : sample_end;
-    if (token != token_end && !(token_end-token == 1 && *token == '.'))
-    {
-     unsigned int number = 0;
-     for (const char *p=token; p<token_end; ++p)
-     {
-      const unsigned int digit = static_cast<unsigned char>(*p)-'0';
-      if (digit > 9 || number > (static_cast<unsigned int>(INT_MAX)-digit)/10)
-       return false;
-      number = number*10+digit;
-     }
-     value = static_cast<int>(number);
-    }
-   }
-  }
-  result.values[i] = value;
-  sample = tab ? tab+1 : end;
- }
+  if (!reader.next(result.values[i])) return false;
  return true;
 }
 

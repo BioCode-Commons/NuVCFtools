@@ -18,6 +18,7 @@ extern output_log LOG;
 using namespace std;
 
 class parallel_bgzf_input;
+struct native_gzip_reader;
 
 class vcf_file : public variant_file
 {
@@ -35,6 +36,7 @@ protected:
 
 private:
 	parallel_bgzf_input *parallel_input;
+	native_gzip_reader *native_input;
 	int enable_parallel_input(int thread_budget, const string &output_path, bool output_stream) override;
 	char *read_gz_chunk();
 	char *gz_readbuffer;

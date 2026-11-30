@@ -4,6 +4,8 @@
 #include "entry.h"
 #include "parameters.h"
 #include "hwe_parallel.h"
+#include "format_scan.h"
+#include "depth_scan.h"
 #include <cstring>
 #include <cmath>
 #include <limits>
@@ -114,6 +116,37 @@ inline bool stats_site_probe(const char* row, size_t size, stats_site_fields& si
     return true;
 }
 
+
+struct stats_depth_totals
+{
+    unsigned int sum, sumsq, count;
+    stats_depth_totals() : sum(0), sumsq(0), count(0) {}
+};
+
+// Decode directly into one site's sufficient statistics. No per-sample DP
+// vector is needed. Totals are published only after the entire row is valid.
+inline bool stats_depth_probe(const char* bytes, size_t size,
+    const std::vector<bool>& included, stats_depth_totals& totals)
+{
+    if (included.size() > std::numeric_limits<unsigned int>::max()) return false;
+    vcf_depth_scan::reader reader;
+    if (!reader.reset(bytes, size, static_cast<unsigned int>(included.size()))) return false;
+    stats_depth_totals pending;
+    for (size_t sample=0; sample<included.size(); ++sample) {
+        int value;
+        if (!reader.next(value)) return false;
+        if (!included[sample] || value < 0) continue;
+        // The original product is signed int, then added to unsigned int.
+        // Preserve those widths and send unsafe products to the legacy path.
+        if (value > 46340) return false;
+        pending.sum += value;
+        pending.sumsq += value*value;
+        ++pending.count;
+    }
+    totals = pending;
+    return true;
+}
+
 // The first filtered fast path supports only genotype quality/depth filters.
 // All site filters retain the original decoder and its ordered state changes.
 inline bool quality_depth_filters_only(const parameters& p)
@@ -126,23 +159,6 @@ inline bool quality_depth_filters_only(const parameters& p)
     without_genotype_filters.min_genotype_depth = -1;
     without_genotype_filters.max_genotype_depth = std::numeric_limits<int>::max();
     return unfiltered_stats_records(without_genotype_filters);
-}
-
-// Match the ordinary integer and missing-value subset of atoi/atof exactly.
-// Signs, fractions, exponents and overflow keep the legacy conversion path.
-inline bool stats_integer_field(const char* begin, const char* end, int& value)
-{
-    value = -1;
-    if (begin == end || (end-begin == 1 && *begin == '.')) return true;
-    unsigned int number = 0;
-    for (const char* p = begin; p < end; ++p) {
-        const unsigned int digit = static_cast<unsigned char>(*p)-'0';
-        if (digit > 9 || number > (static_cast<unsigned int>(std::numeric_limits<int>::max())-digit)/10)
-            return false;
-        number = number*10+digit;
-    }
-    value = static_cast<int>(number);
-    return true;
 }
 
 inline void format_filtered_missingness_record(const char* bytes, size_t size,
@@ -193,15 +209,16 @@ inline void format_filtered_missingness_record(const char* bytes, size_t size,
     unsigned int total=0, missing=0, filtered=0;
     const char* sample = format_end+1;
     for (size_t i=0; i<included.size(); ++i) {
-        const char* tab = static_cast<const char*>(std::memchr(sample, '\t', end-sample));
-        const char* sample_end = tab ? tab : end;
-        if ((i+1 < included.size()) != (tab != NULL)) return;
         const char* gt = NULL;
         int quality=-1, depth=-1;
+        const char* token = sample;
+        vcf_format_scan::sample_prefix delimiters(sample, end);
         field = 0;
-        for (const char* token=sample; token<=sample_end && field<=last_field; ++field) {
-            const char* colon = static_cast<const char*>(std::memchr(token, ':', sample_end-token));
-            const char* token_end = colon ? colon : sample_end;
+        // Scan the required FORMAT prefix only once. The unused tail (often
+        // long PL values) is skipped with memchr after the last needed field.
+        for (; token<=end && field<=last_field; ++field) {
+            const char* token_end = delimiters.field_end(token);
+            const bool has_colon = token_end < end && *token_end == ':';
             if (field == gt_index) {
                 if (token_end-token != 3 ||
                     (token[1]!='/' && token[1]!='|') ||
@@ -209,13 +226,16 @@ inline void format_filtered_missingness_record(const char* bytes, size_t size,
                     (token[2]!='.' && (token[2]<'0' || token[2]>'9'))) return;
                 gt = token;
             } else if (filter_gq && field == gq_index) {
-                if (!stats_integer_field(token, token_end, quality)) return;
+                if (!vcf_format_scan::integer(token, token_end, quality)) return;
             } else if (filter_dp && field == dp_index) {
-                if (!stats_integer_field(token, token_end, depth)) return;
+                if (!vcf_format_scan::integer(token, token_end, depth)) return;
             }
-            if (!colon) break;
-            token = colon+1;
+            token = token_end;
+            if (!has_colon) break;
+            ++token;
         }
+        const char* tab = delimiters.sample_tab(token);
+        if ((i+1 < included.size()) != (tab != NULL)) return;
         if (!gt) return;
         // set_indv_GQUALITY clamps every present value above99.
         if (quality > 99) quality = 99;

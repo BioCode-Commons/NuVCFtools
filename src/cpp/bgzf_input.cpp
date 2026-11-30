@@ -1,4 +1,5 @@
 #include "bgzf_input.h"
+#include "optional_zlib_ng.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -14,32 +15,40 @@
 
 struct parallel_bgzf_input::state
 {
-    enum { block_bytes = 65536, io_bytes = 1048576, slot_count = 16 };
-    enum block_status { free_block, ready_block, working_block, done_block };
-    struct block
+    enum { block_bytes = 65536, io_bytes = 1048576, slot_count = 16, members_per_task = 8 };
+    enum task_status { free_task, ready_task, working_task, done_task };
+    struct member
     {
         unsigned char compressed[block_bytes], decoded[block_bytes];
         unsigned int compressed_size, decoded_size;
+        member() : compressed_size(0), decoded_size(0) {}
+    };
+    // A fixed number of members shares one queue operation. Each member is
+    // still independently inflated and checked; no whole-file index is kept.
+    struct task
+    {
+        member members[members_per_task];
+        size_t count;
         bool valid;
-        block_status status;
-        block() : compressed_size(0), decoded_size(0), valid(false), status(free_block) {}
+        task_status status;
+        task() : count(0), valid(false), status(free_task) {}
     };
 
     FILE *file;
     struct stat original;
-    std::vector<block> blocks;
+    std::vector<task> tasks;
     std::vector<char> file_buffer, staging;
     std::vector<std::thread> workers;
     std::mutex mutex;
     std::condition_variable work_available, work_finished;
-    size_t head, tail, next_work, queued, ready, front_offset;
-    bool stopping, input_finished, failed, past_end;
+    size_t head, tail, next_work, queued, ready, front_offset, front_member;
+    bool stopping, input_finished, failed, past_end, head_acquired;
     z_off_t position;
 
     explicit state(size_t slots)
-        : file(NULL), blocks(slots), file_buffer(io_bytes), staging(io_bytes),
-          head(0), tail(0), next_work(0), queued(0), ready(0), front_offset(0),
-          stopping(false), input_finished(false), failed(false), past_end(false), position(0) {}
+        : file(NULL), tasks(slots), file_buffer(io_bytes), staging(io_bytes),
+          head(0), tail(0), next_work(0), queued(0), ready(0), front_offset(0), front_member(0),
+          stopping(false), input_finished(false), failed(false), past_end(false), head_acquired(false), position(0) {}
 
     ~state()
     {
@@ -75,7 +84,8 @@ struct parallel_bgzf_input::state
     {
         z_stream stream;
         memset(&stream, 0, sizeof(stream));
-        const bool initialized = inflateInit2(&stream, 31) == Z_OK;
+        native_gzip_decoder *native = native_gzip_decoder_open();
+        bool initialized = !native && inflateInit2(&stream, 31) == Z_OK;
         for (;;)
         {
             std::unique_lock<std::mutex> lock(mutex);
@@ -83,35 +93,53 @@ struct parallel_bgzf_input::state
             if (stopping)
             {
                 if (initialized) inflateEnd(&stream);
+                native_gzip_decoder_close(native);
                 return;
             }
-            block &job = blocks[next_work];
-            next_work = (next_work + 1) % blocks.size();
+            task &job = tasks[next_work];
+            next_work = (next_work + 1) % tasks.size();
             --ready;
-            job.status = working_block;
+            job.status = working_task;
             lock.unlock();
 
-            bool valid = false;
-            unsigned int size = 0;
-            // Full gzip inflation verifies the member header, CRC and ISIZE.
-            // Raw deflate alone would silently accept damaged BGZF members.
-            // Reset preserves the gzip/CRC checks and reuses this worker's
-            // decompression state instead of allocating it for every member.
-            if (initialized && inflateReset(&stream) == Z_OK)
+            bool valid = true;
+            for (size_t i=0; i<job.count; ++i)
             {
-                stream.next_in = job.compressed;
-                stream.avail_in = job.compressed_size;
-                stream.next_out = job.decoded;
-                stream.avail_out = block_bytes;
-                const int result = inflate(&stream, Z_FINISH);
-                valid = result == Z_STREAM_END && stream.total_in == job.compressed_size &&
-                        stream.total_out <= block_bytes;
-                size = static_cast<unsigned int>(stream.total_out);
+                member &part = job.members[i];
+                bool member_valid = false;
+                unsigned int size = 0;
+                // Reset for each complete gzip member, preserving its header,
+                // CRC, ISIZE and exact compressed-byte consumption checks.
+                if (native)
+                {
+                    size_t decoded_size = 0;
+                    member_valid = native_gzip_decode(native, part.compressed, part.compressed_size,
+                                                     part.decoded, block_bytes, decoded_size);
+                    if (member_valid) size = static_cast<unsigned int>(decoded_size);
+                }
+                if (!member_valid)
+                {
+                    // Optional-backend failures retain system zlib fallback.
+                    if (!initialized) initialized = inflateInit2(&stream, 31) == Z_OK;
+                    if (initialized && inflateReset(&stream) == Z_OK)
+                    {
+                        stream.next_in = part.compressed;
+                        stream.avail_in = part.compressed_size;
+                        stream.next_out = part.decoded;
+                        stream.avail_out = block_bytes;
+                        const int result = inflate(&stream, Z_FINISH);
+                        member_valid = result == Z_STREAM_END &&
+                                       stream.total_in == part.compressed_size &&
+                                       stream.total_out <= block_bytes;
+                        size = static_cast<unsigned int>(stream.total_out);
+                    }
+                }
+                part.decoded_size = size;
+                if (!member_valid) { valid = false; break; }
             }
             lock.lock();
             job.valid = valid;
-            job.decoded_size = size;
-            job.status = done_block;
+            job.status = done_task;
             work_finished.notify_one();
         }
     }
@@ -120,37 +148,44 @@ struct parallel_bgzf_input::state
     {
         if (failed) return false;
         if (!unchanged()) { failed = true; return false; }
-        while (queued < blocks.size() && !input_finished)
+        while (queued < tasks.size() && !input_finished)
         {
-            block &job = blocks[tail];
-            const size_t count = fread(job.compressed, 1, 18, file);
-            if (count == 0 && feof(file) && !ferror(file))
+            task &job = tasks[tail];
+            job.count = 0;
+            while (job.count < members_per_task)
             {
-                input_finished = true;
-                break;
+                member &part = job.members[job.count];
+                const size_t count = fread(part.compressed, 1, 18, file);
+                if (count == 0 && feof(file) && !ferror(file))
+                {
+                    input_finished = true;
+                    break;
+                }
+                const unsigned char *h = part.compressed;
+                // Other valid gzip headers retain the original gzgets path.
+                if (count != 18 || h[0] != 31 || h[1] != 139 || h[2] != 8 || h[3] != 4 ||
+                    h[10] != 6 || h[11] != 0 || h[12] != 'B' || h[13] != 'C' ||
+                    h[14] != 2 || h[15] != 0)
+                {
+                    failed = true;
+                    return false;
+                }
+                const unsigned int size = 1u + h[16] + (static_cast<unsigned int>(h[17]) << 8);
+                if (size < 26 || size > block_bytes ||
+                    fread(part.compressed + 18, 1, size - 18, file) != size - 18)
+                {
+                    failed = true;
+                    return false;
+                }
+                part.compressed_size = size;
+                ++job.count;
             }
-            const unsigned char *h = job.compressed;
-            // Deliberately narrow format. Other valid gzip headers use gzgets.
-            if (count != 18 || h[0] != 31 || h[1] != 139 || h[2] != 8 || h[3] != 4 ||
-                h[10] != 6 || h[11] != 0 || h[12] != 'B' || h[13] != 'C' ||
-                h[14] != 2 || h[15] != 0)
-            {
-                failed = true;
-                return false;
-            }
-            const unsigned int size = 1u + h[16] + (static_cast<unsigned int>(h[17]) << 8);
-            if (size < 26 || size > block_bytes ||
-                fread(job.compressed + 18, 1, size - 18, file) != size - 18)
-            {
-                failed = true;
-                return false;
-            }
+            if (job.count == 0) break;
             {
                 std::lock_guard<std::mutex> lock(mutex);
-                job.compressed_size = size;
                 job.valid = false;
-                job.status = ready_block;
-                tail = (tail + 1) % blocks.size();
+                job.status = ready_task;
+                tail = (tail + 1) % tasks.size();
                 ++queued;
                 ++ready;
             }
@@ -159,16 +194,23 @@ struct parallel_bgzf_input::state
         return true;
     }
 
+    member &current_member() { return tasks[head].members[front_member]; }
+
     void release()
     {
-        std::lock_guard<std::mutex> lock(mutex);
-        blocks[head].status = free_block;
-        head = (head + 1) % blocks.size();
-        --queued;
         front_offset = 0;
+        // Reuse the acquired task while the consumer walks its ordered
+        // members; workers cannot touch it again until the last is released.
+        if (++front_member < tasks[head].count) return;
+        std::lock_guard<std::mutex> lock(mutex);
+        tasks[head].status = free_task;
+        head = (head + 1) % tasks.size();
+        --queued;
+        front_member = 0;
+        head_acquired = false;
     }
 
-    // Returns a nonempty decoded block, EOF, or unavailability. Empty members
+    // Returns a nonempty decoded task, EOF, or unavailability. Empty members
     // are ordinary concatenation members, even the nominal BGZF EOF marker.
     int front()
     {
@@ -176,13 +218,19 @@ struct parallel_bgzf_input::state
         {
             if (!fill()) return -1;
             if (queued == 0) return 0;
-            block &job = blocks[head];
+            task &job = tasks[head];
+            if (!head_acquired)
             {
                 std::unique_lock<std::mutex> lock(mutex);
-                work_finished.wait(lock, [&job] { return job.status == done_block; });
+                work_finished.wait(lock, [&job] { return job.status == done_task; });
                 if (!job.valid) { failed = true; return -1; }
+                // The consumer owns this completed task until its last member
+                // is released.
+                // Row fragments need no further lock; fill() still checks
+                // the file before every access, including cached tasks.
+                head_acquired = true;
             }
-            if (front_offset < job.decoded_size) return 1;
+            if (front_offset < current_member().decoded_size) return 1;
             release();
         }
     }
@@ -205,7 +253,7 @@ struct parallel_bgzf_input::state
         int result;
         while ((result = front()) == 1)
         {
-            const unsigned int size = blocks[head].decoded_size;
+            const unsigned int size = current_member().decoded_size;
             if (total > std::numeric_limits<z_off_t>::max() - size) return false;
             total += size;
             release();
@@ -224,12 +272,22 @@ struct parallel_bgzf_input::state
             work_available.notify_all();
             for (size_t i=0; i<workers.size(); ++i) workers[i].join();
             workers.clear();
+            // Validation has drained every task and all validator threads are
+            // joined. Release their larger ring before starting the live pool;
+            // resize alone would retain its allocation.
+            const size_t live_slots = std::max<size_t>(slot_count, 2*count);
+            if (live_slots < tasks.size())
+            {
+                std::vector<task> live_tasks(live_slots);
+                tasks.swap(live_tasks);
+            }
         }
         {
             std::lock_guard<std::mutex> lock(mutex);
             stopping = false;
-            head = tail = next_work = queued = ready = front_offset = 0;
+            head = tail = next_work = queued = ready = front_offset = front_member = 0;
             input_finished = failed = false;
+            head_acquired = false;
         }
         if (validation_workers != count)
             for (int i=0; i<count; ++i) workers.emplace_back(&state::work, this);
@@ -238,7 +296,7 @@ struct parallel_bgzf_input::state
         while (position < offset)
         {
             if (front() != 1) return false;
-            const size_t available = blocks[head].decoded_size - front_offset;
+            const size_t available = current_member().decoded_size - front_offset;
             const size_t used = static_cast<size_t>(std::min<z_off_t>(available, offset-position));
             front_offset += used;
             position += used;
@@ -256,7 +314,7 @@ struct parallel_bgzf_input::state
             const int status = front();
             if (status < 0) return false;
             if (status == 0) { reached_end = true; break; }
-            const block &job = blocks[head];
+            const member &job = current_member();
             const unsigned char *begin = job.decoded + front_offset;
             size_t used = std::min<size_t>(job.decoded_size-front_offset,
                                           limit-1-destination.size());
@@ -292,7 +350,7 @@ struct parallel_bgzf_input::state
             const int status = front();
             if (status < 0) return false;
             if (status == 0) { reached_end = true; break; }
-            const block &job = blocks[head];
+            const member &job = current_member();
             const unsigned char *begin = job.decoded + front_offset;
             size_t used = std::min<size_t>(job.decoded_size-front_offset, length-1-produced);
             const unsigned char *newline = static_cast<const unsigned char*>(memchr(begin, '\n', used));

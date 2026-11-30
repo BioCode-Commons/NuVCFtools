@@ -1011,7 +1011,119 @@ void variant_file::output_individuals_by_mean_depth(const parameters &params)
 			}
 		}
 	};
-	for_each_depth_record(e, params.stats_threads, input_workers, process_row);
+	// Complete ordinary rows need only their DP values. Batch sums are merged
+	// only while integer additions remain exact; other rows retain input order.
+	const depth_raw_probe probe = e->get_depth_raw_probe();
+	const bool direct_depth = probe && !params.stream_out && unfiltered_stats_records(params) &&
+		meta_data.N_indv && meta_data.N_indv <= depth_parallel::batch_bytes;
+	if (direct_depth)
+	{
+		vector<char> saved_row;
+		const char *pending_row = NULL;
+		size_t pending_size = 0;
+		auto restore_previous_row = [&]()
+		{
+			if (!pending_row) return;
+			// A short fallback row may inherit FORMAT or sample text. Restore
+			// the last complete row without parsing GT or changing diagnostics.
+			e->reset_span(pending_row, pending_size);
+			e->parse_full_entry(true);
+			pending_row = NULL;
+		};
+		const unsigned int samples = meta_data.N_indv;
+		auto prepare = [probe, samples](const char *bytes, size_t size,
+			depth_record_result &record)
+		{
+			record.values_valid = probe(bytes, size, samples, record.depths);
+			stats_site_fields site;
+			record.output_valid = record.values_valid && stats_site_probe(bytes, size, site, true);
+		};
+		auto publish = [&](const char *bytes, size_t size, const depth_record_result &record)
+		{
+			if (record.values_valid && record.output_valid)
+			{
+				++N_entries;
+				++N_kept_entries;
+				for (unsigned int ui=0; ui<meta_data.N_indv; ++ui)
+				{
+					const int value = record.depths.values[ui];
+					if (include_indv[ui] && value >= 0)
+					{
+						depth_sum[ui] += value;
+						++count[ui];
+					}
+				}
+				pending_size = size;
+				if (record.last_in_batch)
+				{
+					// One bounded copy also protects the serial input buffer
+					// before it is reused for the next row.
+					saved_row.assign(bytes, bytes+size);
+					pending_row = saved_row.data();
+				}
+				else pending_row = bytes;
+				return;
+			}
+			restore_previous_row();
+			e->reset_span(bytes, size);
+			process_row(&record);
+		};
+
+		auto publish_batch = [&](const char *last_row, size_t last_size,
+			size_t row_count, const depth_batch_totals &totals)
+		{
+			// Validate every sample before changing any published state.
+			// Otherwise replay the entire raw batch in its original row order.
+			for (unsigned int ui=0; ui<meta_data.N_indv; ++ui)
+				if (include_indv[ui] &&
+					!depth_batch_merge_is_exact(depth_sum[ui], count[ui],
+						totals.sums[ui], totals.counts[ui]))
+					return false;
+			// Preserve the predecessor needed by a later truncated fallback.
+			saved_row.assign(last_row, last_row+last_size);
+			pending_row = saved_row.data();
+			pending_size = last_size;
+			for (unsigned int ui=0; ui<meta_data.N_indv; ++ui)
+				if (include_indv[ui])
+				{
+					depth_sum[ui] += static_cast<double>(totals.sums[ui]);
+					count[ui] += static_cast<int>(totals.counts[ui]);
+				}
+			N_entries += static_cast<unsigned int>(row_count);
+			N_kept_entries += static_cast<unsigned int>(row_count);
+			return true;
+		};
+		std::unique_ptr<depth_parallel> parallel;
+		const int workers = params.stats_threads-1-input_workers;
+		if (workers > 0)
+		{
+			try { parallel.reset(new depth_parallel(workers, 2*params.stats_threads,
+				meta_data.N_indv, prepare, publish, publish_batch)); }
+			catch (const std::exception &) { /* Use the same ordered serial path. */ }
+		}
+		vector<char> row;
+		depth_record_result record = {};
+		record.last_in_batch = true;
+		while (!eof())
+		{
+			get_entry(row);
+			if (parallel && parallel->append(row)) continue;
+			if (parallel) parallel->flush();
+			if (row.size() <= depth_parallel::batch_bytes)
+			{
+				prepare(row.data(), row.size(), record);
+				publish(row.data(), row.size(), record);
+			}
+			else
+			{
+				restore_previous_row();
+				e->reset(row);
+				process_row(NULL);
+			}
+		}
+		if (parallel) parallel->flush();
+	}
+	else for_each_depth_record(e, params.stats_threads, input_workers, process_row);
 
 	for (unsigned int ui=0; ui<meta_data.N_indv; ui++)
 	{
@@ -3982,7 +4094,126 @@ void variant_file::output_site_depth(const parameters &params, bool output_mean)
 		else
 			out << sum << "\t" << sumsq << endl;
 	};
-	for_each_depth_record(e, params.stats_threads, input_workers, process_row);
+
+	// Eligible rows are reduced directly while decoding, in either mode. Keep the legacy
+	// entry decoder for all filters, unusual metadata and unsafe signed squares.
+	const depth_raw_probe probe = e->get_depth_raw_probe();
+	const int workers = params.stats_threads-1-input_workers;
+	std::unique_ptr<depth_parallel> parallel;
+	bool serial_prepared = false;
+	vector<char> saved_row;
+	const char *pending_row = NULL;
+	size_t pending_size = 0;
+	auto restore_previous_row = [&]()
+	{
+		if (!pending_row) return;
+		// A truncated row may inherit sample text and metadata from its
+		// predecessor. Materialize that state only before a serial fallback.
+		e->reset_span(pending_row, pending_size);
+		e->parse_full_entry(true);
+		pending_row = NULL;
+	};
+	// Stream output keeps the original per-field write/error boundaries.
+	if (probe && typeid(*e) == typeid(vcf_entry) && !params.stream_out && (!output_mean || FLT_EVAL_METHOD == 0) &&
+		unfiltered_stats_records(params) && e->N_indv && e->N_indv <= depth_parallel::batch_bytes)
+	{
+		const std::ios_base::fmtflags flags = out.flags();
+		const std::streamsize precision = out.precision();
+		const std::locale locale = out.getloc();
+		auto prepare = [&, probe, flags, precision, locale](const char *bytes, size_t size,
+			depth_record_result &record)
+		{
+			record.values_valid = false; // Fused reduction does not create a DP array.
+			record.output_valid = false;
+			stats_depth_totals totals;
+			stats_site_fields site;
+			if (!stats_depth_probe(bytes, size, include_indv, totals) ||
+				!stats_site_probe(bytes, size, site, true)) return;
+			const unsigned int sum=totals.sum, sumsq=totals.sumsq, n=totals.count;
+			std::ostringstream text;
+			text.imbue(locale); text.flags(flags); text.precision(precision);
+			text << site.chrom << '\t' << site.position << '\t';
+			if (output_mean)
+			{
+				const double mean = double(sum)/n;
+				const double var = ((double(sumsq)/n)-(mean*mean))*double(n)/double(n-1);
+				text << mean << '\t' << var << '\n';
+			}
+			else text << sum << '\t' << sumsq << '\n';
+			// Metadata is already limited to 4096 bytes. Also cap retained
+			// output per record, independently of the input's total length.
+			// At 16 threads, 32 slots * 512 records * 8192 bytes bounds
+			// queued output payload to 128 MiB (usually much less).
+			const string formatted = text.str();
+			if (formatted.size() > 8192) return;
+			record.output_text = formatted;
+			record.output_valid = true;
+		};
+		auto publish = [&](const char *bytes, size_t size, const depth_record_result &record)
+		{
+			if (record.output_valid)
+			{
+				++N_entries;
+				++N_kept_entries;
+				out << record.output_text;
+				out.flush(); // The original site-depth output uses endl.
+				pending_size = size;
+				if (record.last_in_batch)
+				{
+					saved_row.assign(bytes, bytes+size);
+					pending_row = saved_row.data();
+				}
+				else pending_row = bytes;
+				return;
+			}
+			restore_previous_row();
+			e->reset_span(bytes, size);
+			process_row(&record);
+		};
+		if (workers > 0)
+		{
+			try { parallel.reset(new depth_parallel(workers, 2*params.stats_threads,
+				meta_data.N_indv, prepare, publish)); }
+			catch (const std::exception &) { /* Retain the existing serial fallback. */ }
+		}
+		else if (params.stats_threads == 1)
+		{
+			serial_prepared = true;
+			vector<char> row;
+			depth_record_result record = {};
+			record.last_in_batch = true;
+			while (!eof())
+			{
+				get_entry(row);
+				if (!row.empty() && row.size() <= depth_parallel::batch_bytes)
+				{
+					prepare(row.data(), row.size(), record);
+					publish(row.data(), row.size(), record);
+				}
+				else
+				{
+					restore_previous_row();
+					e->reset(row);
+					process_row(NULL);
+				}
+			}
+		}
+	}
+	if (parallel)
+	{
+		vector<char> row;
+		while (!eof())
+		{
+			get_entry(row);
+			if (parallel->append(row)) continue;
+			parallel->flush();
+			restore_previous_row();
+			e->reset(row);
+			process_row(NULL);
+		}
+		parallel->flush();
+	}
+	else if (!serial_prepared) for_each_depth_record(e, params.stats_threads, input_workers, process_row);
 	delete e;
 }
 
