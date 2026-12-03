@@ -1,3 +1,7 @@
+#include "bgzf_stats_scan.hpp"
+#include "stats_file_stage.h"
+#include "depth_file_fold.h"
+#include "missingness_file_fold.h"
 #include "bgzf_parallel.h"
 #include "bgzf_input.h"
 #include "optional_zlib_ng.h"
@@ -35,6 +39,7 @@ bool separate_output(const std::string &input, const std::string &output, bool o
 
 vcf_file::vcf_file(const parameters &p, bool diff)
 {
+	have_stats_snapshot = stats_consumed = false;
 	parallel_input = NULL;
 	native_input = NULL;
 	if (!diff)
@@ -54,6 +59,12 @@ vcf_file::vcf_file(const parameters &p, bool diff)
 	N_entries = 0; N_kept_entries = 0;
 	meta_data = header();
 
+	if ((p.output_Tajima_D_bin_size > 0 || p.pi_window_size > 0 || p.output_HWE || p.output_het || p.output_freq || p.output_counts || p.output_site_missingness || p.output_site_pi || p.output_site_depth || p.output_site_mean_depth || p.output_indv_depth || p.output_indv_missingness) && compressed && !stream)
+	{
+		const int saved_errno = errno;
+		have_stats_snapshot = stat(filename.c_str(), &stats_snapshot) == 0 && S_ISREG(stats_snapshot.st_mode);
+		errno = saved_errno;
+	}
 	if (stream && compressed)
 		open_gz();
 	else if (stream)
@@ -314,6 +325,7 @@ void vcf_file::close()
 
 bool vcf_file::eof()
 {
+	if (stats_consumed) return true;
 	bool out;
 	if (!compressed)
 		out = file_in->eof();
@@ -485,4 +497,165 @@ int vcf_file::enable_parallel_input(int thread_budget, const string &output_path
 	}
 	errno = saved_errno;
 	return reserved;
+}
+
+bool vcf_file::stats_range_start(const parameters& params, const string& output, int64_t& start)
+{
+    if (!have_stats_snapshot || parallel_input || stats_consumed || N_entries || N_kept_entries ||
+        params.stream_out || include_indv.empty() || include_indv.size() > hwe_parallel::batch_bytes ||
+        !(unfiltered_stats_records(params) || quality_depth_filters_only(params))) return false;
+    struct stat current, destination;
+    // Special destinations retain their original stream semantics.
+    if (stat(output.c_str(), &destination) == 0) {
+        if (!S_ISREG(destination.st_mode)) return false;
+    } else if (errno != ENOENT) return false;
+    int error = Z_OK;
+    start = native_input ? native_gzip_tell(native_input) : gztell(gzfile_in);
+    if (native_input) error = native_gzip_error(native_input);
+    else gzerror(gzfile_in, &error);
+    return start > 0 && !eof() && error == Z_OK && separate_output(filename, output, false) &&
+        stat(filename.c_str(), &current) == 0 && stats_bgzf::same_snapshot(stats_snapshot, current);
+}
+
+// Keep the original input cursor at the header until the complete speculative
+// scan, ordered staging, and publication succeed. A failure closes any output;
+// the ordinary path then reopens it with truncation and replays from that cursor.
+bool vcf_file::output_stats_ranges(const parameters& params,
+    const string& output, stats_output_kind kind, const counted_processor& formatter)
+{
+    const int requested_threads = kind == stats_output_kind::hardy ? params.hwe_threads : params.stats_threads;
+    if (kind != stats_output_kind::frequency && kind != stats_output_kind::counts &&
+        kind != stats_output_kind::site_missing && kind != stats_output_kind::site_pi &&
+        kind != stats_output_kind::hardy) return false;
+    if (kind == stats_output_kind::hardy && !formatter) return false;
+    // A single reader can count directly from decoded BGZF records too. Keep
+    // the same bounded transaction and publication rules as the range workers.
+    if (requested_threads < 1 || requested_threads > 16) return false;
+    stats_bgzf::detail::errno_guard saved_errno;
+    try {
+        int64_t start = 0;
+        if (!stats_range_start(params, output, start)) return false;
+        struct stat current;
+        stats_file_stage::transaction stage(params, include_indv, kind, formatter);
+        const unsigned threads = static_cast<unsigned>(requested_threads);
+        if (!stage.open(threads, output)) return false;
+        auto interior = [&](unsigned slot, const char* row, size_t size) {
+            return stage.interior(slot, row, size);
+        };
+        auto boundary = [&](unsigned slot, const char* row, size_t size) {
+            return stage.boundary(slot, row, size);
+        };
+        unsigned int rows = 0;
+        const bool scanned = threads == 1
+            ? stats_bgzf::scan_ordered(filename, static_cast<uint64_t>(start), interior, stats_snapshot)
+            : stats_bgzf::scan(filename, static_cast<uint64_t>(start), threads,
+                interior, boundary, &stats_snapshot);
+        if (!scanned || !stage.seal(rows) || stat(filename.c_str(), &current) != 0 ||
+            !stats_bgzf::same_snapshot(stats_snapshot, current)) return false;
+        std::ofstream result(output.c_str(), std::ios::out);
+        if (!result.is_open() || !stage.publish(result)) return false;
+        result.close();
+        if (!result) return false;
+        if (!stage.close()) return false;
+        N_entries = N_kept_entries = rows;
+        stats_consumed = true;
+        return true;
+    } catch (const std::exception&) {
+        // Allocation, temporary-file or worker setup failures replay normally.
+        return false;
+    }
+}
+
+// Private per-sample integer counters share the validated BGZF scanner.
+// Results stay unpublished until every range and exactness check succeeds.
+template <typename Slot, typename Process, typename Commit>
+bool vcf_file::fold_individual_records(const parameters &params, const string &output,
+    Process process, Commit commit)
+{
+    const unsigned int samples = meta_data.N_indv;
+    const size_t counter_bytes = std::max(sizeof(uint64_t)+sizeof(unsigned int),
+        2*sizeof(unsigned int)+sizeof(int));
+    // At most 1 MiB of sample arrays per slot (16 MiB for all 16 slots).
+    // Reader buffers and merged output arrays are bounded separately.
+    if (params.stats_threads < 1 || params.stats_threads > 16 || !samples ||
+        samples != include_indv.size() || samples > depth_parallel::batch_bytes/counter_bytes)
+        return false;
+    stats_bgzf::detail::errno_guard saved_errno;
+    try
+    {
+        int64_t start = 0;
+        if (!stats_range_start(params, output, start)) return false;
+        const unsigned int threads = static_cast<unsigned int>(params.stats_threads);
+        vector<Slot> parts;
+        parts.reserve(threads);
+        for (unsigned int i=0; i<threads; ++i) parts.emplace_back(samples);
+        auto row = [&](unsigned int slot, const char *bytes, size_t size)
+        {
+            return process(parts[slot], bytes, size);
+        };
+        // Seam callbacks run after every worker joins, so slot zero is free.
+        // These integer totals are commutative; no second reader is needed.
+        auto boundary = [&](unsigned int, const char *bytes, size_t size)
+        {
+            return row(0, bytes, size);
+        };
+        const bool scanned = threads == 1
+            ? stats_bgzf::scan_ordered(filename, static_cast<uint64_t>(start), row, stats_snapshot)
+            : stats_bgzf::scan(filename, static_cast<uint64_t>(start), threads,
+                row, boundary, &stats_snapshot);
+        struct stat current;
+        unsigned int sites = 0;
+        if (!scanned || stat(filename.c_str(), &current) != 0 ||
+            !stats_bgzf::same_snapshot(stats_snapshot, current) || !commit(parts, sites)) return false;
+        N_entries = N_kept_entries = sites;
+        stats_consumed = true;
+        return true;
+    }
+    catch (const std::exception &) { return false; }
+}
+
+bool vcf_file::fold_individual_depth(const parameters &params, const string &output,
+    bool filtered, vector<double> &sums, vector<int> &counts)
+{
+    // INT_MAX squared bounds each partial integer sum only on <=32-bit int.
+    if (std::numeric_limits<int>::digits > 31) return false;
+    typedef depth_file_fold::partial slot;
+    return fold_individual_records<slot>(params, output,
+        [&](slot &part, const char *bytes, size_t size) {
+            return part.add_row(bytes, size, meta_data.N_indv, params, filtered);
+        },
+        [&](const vector<slot> &parts, unsigned int &sites) {
+            return depth_file_fold::finish(parts, include_indv, sums, counts, sites);
+        });
+}
+
+bool vcf_file::fold_individual_missingness(const parameters &params, const string &output,
+    vector<unsigned int> &missing, vector<unsigned int> &called,
+    vector<unsigned int> &rejected)
+{
+    typedef missingness_file_fold::partial slot;
+    const bool all_samples_unfiltered = unfiltered_stats_records(params) &&
+        std::find(include_indv.begin(), include_indv.end(), false) == include_indv.end();
+    return fold_individual_records<slot>(params, output,
+        [&](slot &part, const char *bytes, size_t size) {
+            return part.add_row(bytes, size, params, include_indv, all_samples_unfiltered);
+        },
+        [&](const vector<slot> &parts, unsigned int &sites) {
+            // Unsigned totals have the same addition semantics as the legacy loop.
+            sites = 0;
+            for (const slot &part : parts)
+            {
+                sites += part.sites;
+                for (size_t sample=0; sample<called.size(); ++sample)
+                    if (include_indv[sample])
+                    {
+                        missing[sample] += part.missing[sample];
+                        // Unfiltered sparse rows give every selected sample one observation.
+                        const unsigned observed = part.shared_sites+part.called[sample];
+                        called[sample] += observed;
+                        rejected[sample] += part.sites-observed;
+                    }
+            }
+            return true;
+        });
 }

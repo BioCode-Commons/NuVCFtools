@@ -17,6 +17,13 @@ struct hwe_raw_counts
  unsigned int hom_reference, heterozygous, hom_alternate;
 };
 
+// Filtered counts are sufficient statistics, not a raw-GT adoption certificate.
+struct hwe_filtered_counts
+{
+ int reference, alternate;
+ unsigned int hom_reference, heterozygous, hom_alternate;
+};
+
 struct hwe_numeric_result
 {
  double expected_reference, expected_heterozygous, expected_alternate;
@@ -26,10 +33,15 @@ struct hwe_numeric_result
 struct hwe_record_result
 {
  size_t offset, size;
- bool counts_valid, statistics_valid;
+ bool counts_valid, statistics_valid, filtered_counts_valid;
  bool output_valid, last_in_batch;
+ // The HWE fast path checks the site fields before formatting a row.
+ bool nonbiallelic_valid, metadata_valid;
+ size_t chrom_length;
+ int position;
  std::string output_text;
  hwe_raw_counts counts;
+ hwe_filtered_counts filtered_counts;
  hwe_numeric_result statistics;
  // Optional population hom-ref/heterozygous/hom-alt counts for Fst.
  // The statistics owner limits population count before enabling workers.

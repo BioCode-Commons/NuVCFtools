@@ -15,6 +15,7 @@
 #include <typeinfo>
 #include <memory>
 #include <cfloat>
+#include <atomic>
 
 namespace
 {
@@ -132,6 +133,7 @@ void variant_file::output_frequency(const parameters &params, bool output_counts
 	string output_file = params.output_prefix + ".frq";
 	if (output_counts)
 		output_file += ".count";
+	if (output_stats_ranges(params, output_file, output_counts ? stats_output_kind::counts : stats_output_kind::frequency)) return;
 	const int input_workers = params.stats_threads > 1
 		? enable_parallel_input(params.stats_threads, output_file, params.stream_out) : 0;
 
@@ -171,16 +173,25 @@ void variant_file::output_frequency(const parameters &params, bool output_counts
 	const bool all_genotypes = can_count_all_genotypes(params, *e);
 	unsigned int aa_idx = 0;
 
-	stats_pending_entry pending(e);
+	const bool scan_records = typeid(*e) == typeid(vcf_entry) && !params.stream_out &&
+		(unfiltered_stats_records(params) || quality_depth_filters_only(params));
+	stats_pending_entry pending(e, scan_records ? &params : NULL, scan_records);
 	const bool format_in_workers = all_genotypes && unfiltered_stats_records(params);
+	const bool prepared_only = scan_records && !all_genotypes;
+	const hwe_raw_probe raw_probe = format_in_workers ? e->get_hwe_raw_probe() : NULL;
 	const std::ios_base::fmtflags output_flags = out.flags();
 	const std::streamsize output_precision = out.precision();
 	const std::locale output_locale = out.getloc();
 	auto prepare = [&](const char *bytes, size_t size, hwe_record_result &record)
 	{
+		record.output_valid = false;
 		if (format_in_workers)
 			format_stats_record(bytes, size, record, output_counts ? stats_output_kind::counts : stats_output_kind::frequency, params.suppress_allele_output,
 				output_flags, output_precision, output_locale);
+		if (scan_records && !record.output_valid)
+			format_filtered_count_record(bytes, size, params, include_indv, record,
+				output_counts ? stats_output_kind::counts : stats_output_kind::frequency, params.suppress_allele_output,
+				output_flags, output_precision, output_locale, format_in_workers);
 	};
 	auto publish = [&](const char *bytes, size_t size, const hwe_record_result &record)
 	{
@@ -194,6 +205,14 @@ void variant_file::output_frequency(const parameters &params, bool output_counts
 
 	auto process_row = [&](const vector<char> &row, const hwe_record_result *precomputed)
 	{
+		if (scan_records && !precomputed) {
+			hwe_record_result prepared = {};
+			prepared.last_in_batch = true;
+			if (raw_probe)
+				prepared.counts_valid = raw_probe(row.data(), row.size(), meta_data.N_indv, prepared.counts);
+			prepare(row.data(), row.size(), prepared);
+			if (publish(row.data(), row.size(), prepared)) return;
+		}
 		pending.restore();
 		e->reset(row);
 		N_entries += e->apply_filters(params);
@@ -299,7 +318,7 @@ void variant_file::output_frequency(const parameters &params, bool output_counts
 			}
 		}
 	};
-	for_each_counted_record(params, e, input_workers, process_row, NULL, prepare, publish);
+	for_each_counted_record(params, e, input_workers, process_row, NULL, prepare, publish, prepared_only);
 	delete e;
 }
 
@@ -428,21 +447,8 @@ void variant_file::output_hwe(const parameters &params)
 	LOG.printLOG("Outputting HWE statistics (but only for biallelic loci)\n");
 
 	string output_file = params.output_prefix + ".hwe";
-	const int reserved_input_workers = params.hwe_threads > 1
-		? enable_parallel_input(params.hwe_threads, output_file, params.stream_out) : 0;
-	streambuf * buf;
 	ofstream temp_out;
-	if (!params.stream_out)
-	{
-		temp_out.open(output_file.c_str(), ios::out);
-		if (!temp_out.is_open()) LOG.error("Could not open output file: " + output_file, 12);
-		buf = temp_out.rdbuf();
-	}
-	else
-		buf = cout.rdbuf();
-
-	ostream out(buf);
-	out << "CHR\tPOS\tOBS(HOM1/HET/HOM2)\tE(HOM1/HET/HOM2)\tChiSq_HWE\tP_HWE\tP_HET_DEFICIT\tP_HET_EXCESS" << endl;
+	ostream out(params.stream_out ? cout.rdbuf() : temp_out.rdbuf());
 
 	/* PLINK code:
 	// b11 = Nhom1, b12 = Nhet, b22 = Nhom2
@@ -480,10 +486,68 @@ void variant_file::output_hwe(const parameters &params)
 		params.min_genotype_depth <= 0 && params.max_genotype_depth == numeric_limits<int>::max() &&
 		params.geno_filter_flags_to_exclude.empty() && !params.remove_all_filtered_genotypes;
 
+	// The shared scanner proves all GT tokens and applies only supported
+	// sample/DP/GQ masks. Other filters and unusual rows keep the original path.
+	const bool direct_hwe_counts = gt_state_owned && e->N_indv > 0 && e->N_indv <= 46340 &&
+		e->include_indv.size() == e->N_indv &&
+		(unfiltered_stats_records(params) || quality_depth_filters_only(params));
+	stats_pending_entry pending(e, &params, true);
+	stats_pending_entry skipped_pending(e, &params, false, true);
+	// A skipped multiallelic row changes the basic entry state but does not
+	// decode GT. Preserve both predecessors until a serial row needs them.
+	// Each saved row is bounded by the worker's one-MiB admission limit.
+	auto restore_pending = [&]() {
+		pending.restore();
+		skipped_pending.restore();
+	};
+	auto write_hwe_result = [precision](ostream &out, const char *bytes, const hwe_record_result &record)
+	{
+		const hwe_numeric_result &statistics = record.statistics;
+		const unsigned int hom1 = record.counts_valid ? record.counts.hom_reference
+			: record.filtered_counts.hom_reference;
+		const unsigned int het = record.counts_valid ? record.counts.heterozygous
+			: record.filtered_counts.heterozygous;
+		const unsigned int hom2 = record.counts_valid ? record.counts.hom_alternate
+			: record.filtered_counts.hom_alternate;
+		out.write(bytes, record.chrom_length);
+		out << "\t" << record.position;
+		out << "\t" << hom1 << "/" << het << "/" << hom2;
+		out.precision(2);
+		out << fixed << "\t" << statistics.expected_reference << "/"
+			<< statistics.expected_heterozygous << "/" << statistics.expected_alternate;
+		out.precision(precision);
+		out << scientific;
+		out << "\t" << statistics.chisq << "\t" << statistics.p_hwe << "\t"
+			<< statistics.p_low << "\t" << statistics.p_high << endl;
+	};
+	auto publish_validated = [&](const char *bytes, size_t size, const hwe_record_result &record)
+	{
+		if (record.nonbiallelic_valid)
+		{
+			pending.own();
+			skipped_pending.remember(bytes, size, record);
+			++N_entries;
+			++N_kept_entries;
+			LOG.one_off_warning("\tHWE: Only using biallelic SNPs.");
+			return true;
+		}
+		if (!record.metadata_valid || !record.statistics_valid) return false;
+		// Both metadata and sufficient statistics are already certified. Emit
+		// the original operations in order without copying/reparsing the row.
+		pending.remember(bytes, size, record);
+		skipped_pending.clear();
+		++N_entries;
+		++N_kept_entries;
+		write_hwe_result(out, bytes, record);
+		return true;
+	};
+
 	auto process_row = [&](const vector<char> &row, const hwe_record_result *precomputed)
 	{
+		const bool filtered = precomputed && precomputed->filtered_counts_valid;
+		if (!filtered) restore_pending();
 		e->reset(row);
-		N_entries += e->apply_filters(params);
+		N_entries += filtered ? 1 : e->apply_filters(params);
 
 		if(!e->passed_filters)
 			return;
@@ -496,10 +560,18 @@ void variant_file::output_hwe(const parameters &params)
 			return;	// Isn't biallelic
 		}
 
-		const bool adopted = precomputed && precomputed->counts_valid &&
+		const bool adopted = !filtered && precomputed && precomputed->counts_valid &&
 			e->adopt_hwe_raw_counts(precomputed->counts, all_genotypes_included, gt_state_owned);
-		bool counted = adopted;
-		if (adopted)
+		bool counted = filtered || adopted;
+		if (filtered)
+		{
+			const hwe_filtered_counts &counts = precomputed->filtered_counts;
+			allele_counts.assign(2, 0);
+			allele_counts[0] = counts.reference; allele_counts[1] = counts.alternate;
+			N_non_missing_chr = counts.reference + counts.alternate;
+			b11 = counts.hom_reference; b12 = counts.heterozygous; b22 = counts.hom_alternate;
+		}
+		else if (adopted)
 		{
 			const hwe_raw_counts &counts = precomputed->counts;
 			allele_counts.assign(2, 0);
@@ -525,7 +597,7 @@ void variant_file::output_hwe(const parameters &params)
 			}
 			e->get_allele_counts(allele_counts, N_non_missing_chr);
 		}
-		if (adopted && precomputed->statistics_valid)
+		if ((filtered || adopted) && precomputed->statistics_valid)
 		{
 			const hwe_numeric_result &statistics = precomputed->statistics;
 			exp_11 = statistics.expected_reference;
@@ -556,45 +628,134 @@ void variant_file::output_hwe(const parameters &params)
 		out.precision(precision);
 		out << scientific;
 		out << "\t" << chisq << "\t" << p_hwe << "\t" << p_lo << "\t" << p_hi << endl;
+		if (filtered) {
+			pending.remember(row.data(), row.size(), precomputed->last_in_batch);
+			skipped_pending.clear();
+		}
 	};
 
 	std::unique_ptr<hwe_parallel> parallel;
 	vector<char> committed_line;
-	const hwe_raw_probe probe = params.hwe_threads > 1 ? e->get_hwe_raw_probe() : NULL;
+	const hwe_raw_probe probe = (params.hwe_threads > 1 || direct_hwe_counts)
+		? e->get_hwe_raw_probe() : NULL;
+	const unsigned int samples = e->N_indv;
+	const vector<bool> &included = e->include_indv;
+	const bool metadata_only_skip = direct_hwe_counts && unfiltered_stats_records(params);
+	auto work = [probe, samples, all_genotypes_included, direct_hwe_counts, metadata_only_skip, &params, &included]
+		(const char *bytes, size_t size, hwe_record_result &record)
+	{
+		record.counts_valid = record.filtered_counts_valid = record.statistics_valid = false;
+		record.nonbiallelic_valid = record.metadata_valid = false;
+		if (size && metadata_only_skip)
+		{
+			// With no active filters, HWE rejects a multiallelic row before
+			// reading FORMAT or GT. Validate only what that original path reads;
+			// malformed sample text must remain ignored on this skipped row.
+			stats_site_fields site;
+			stats_counted_alleles alleles;
+			if (stats_site_probe(bytes, size, site, false, &alleles) && alleles.size != 2)
+			{
+				record.nonbiallelic_valid = true;
+				return;
+			}
+		}
+		record.counts_valid = probe && all_genotypes_included && probe(bytes, size, samples, record.counts);
+		if (direct_hwe_counts)
+		{
+			stats_site_fields site;
+			stats_filtered_counts totals;
+			if (record.counts_valid)
+				record.metadata_valid = stats_site_probe(bytes, size, site);
+			else {
+				record.filtered_counts_valid = probe_filtered_stats_record(bytes, size, params, included,
+					site, totals, true, NULL, NULL, &record.filtered_counts, NULL, all_genotypes_included);
+				record.metadata_valid = record.filtered_counts_valid;
+			}
+			if (record.metadata_valid) {
+				record.chrom_length = site.chrom.size();
+				record.position = site.position;
+			} else {
+				// Prove the entire row, including GT indices and active DP/GQ
+				// filters, before replacing the original non-biallelic warning path.
+				stats_counted_alleles alleles;
+				record.nonbiallelic_valid = probe_filtered_stats_record(bytes, size, params, included,
+					site, totals, true, NULL, &alleles) && alleles.size != 2;
+				if (record.nonbiallelic_valid) return;
+			}
+		}
+		if (!record.counts_valid && !record.filtered_counts_valid) return;
+#if FLT_EVAL_METHOD == 0
+		// Extra-precision targets keep floating evaluation in the original
+		// serial path, without intermediate stores in a worker result.
+		hwe_numeric_result &statistics = record.statistics;
+		const unsigned int b11 = record.counts_valid ? record.counts.hom_reference : record.filtered_counts.hom_reference;
+		const unsigned int b12 = record.counts_valid ? record.counts.heterozygous : record.filtered_counts.heterozygous;
+		const unsigned int b22 = record.counts_valid ? record.counts.hom_alternate : record.filtered_counts.hom_alternate;
+		const int reference = record.counts_valid ? record.counts.reference : record.filtered_counts.reference;
+		const int alternate = record.counts_valid ? record.counts.alternate : record.filtered_counts.alternate;
+		const unsigned int non_missing = reference + alternate;
+		const double freq = reference / (double)non_missing;
+		const double tot = b11 + b12 + b22;
+		statistics.expected_reference = freq * freq * tot;
+		statistics.expected_heterozygous = 2.0 * freq * (1.0-freq) * tot;
+		statistics.expected_alternate = (1.0-freq) * (1.0-freq) * tot;
+		const double exp_11 = statistics.expected_reference, exp_12 = statistics.expected_heterozygous,
+			exp_22 = statistics.expected_alternate;
+		statistics.chisq = ( (b11-exp_11)*(b11-exp_11) ) / exp_11
+			+ ( (b12-exp_12)*(b12-exp_12) ) / exp_12
+			+ ( (b22-exp_22)*(b22-exp_22) ) / exp_22;
+		record.statistics_valid = entry::SNPHWE_checked(b12, b11, b22,
+			statistics.p_hwe, statistics.p_low, statistics.p_high) == 0;
+#endif
+	};
+	if (direct_hwe_counts && !params.stream_out && FLT_EVAL_METHOD == 0)
+	{
+		// A successful transaction sees only ordinary biallelic rows and the
+		// original one-time multiallelic warning. All other rows replay normally.
+		std::atomic<bool> skipped(false);
+		const std::locale locale = out.getloc();
+		const std::ios_base::fmtflags flags = out.flags();
+		auto format_range = [&](const char *bytes, size_t size, hwe_record_result &record) {
+			work(bytes, size, record);
+			record.output_valid = false;
+			if (record.nonbiallelic_valid) {
+				skipped.store(true, std::memory_order_relaxed);
+				record.output_text.clear();
+				record.output_valid = true;
+			} else if (record.metadata_valid && record.statistics_valid) {
+				std::ostringstream text;
+				text.imbue(locale); text.flags(flags); text.precision(precision);
+				write_hwe_result(text, bytes, record);
+				record.output_text = text.str();
+				record.output_valid = true;
+			}
+		};
+		if (output_stats_ranges(params, output_file, stats_output_kind::hardy, format_range)) {
+			if (skipped.load(std::memory_order_relaxed))
+				LOG.one_off_warning("\tHWE: Only using biallelic SNPs.");
+			delete e;
+			return;
+		}
+	}
+	const int reserved_input_workers = params.hwe_threads > 1
+		? enable_parallel_input(params.hwe_threads, output_file, params.stream_out) : 0;
 	const int count_workers = params.hwe_threads-1-reserved_input_workers;
+	if (!params.stream_out) {
+		temp_out.open(output_file.c_str(), ios::out);
+		if (!temp_out.is_open()) LOG.error("Could not open output file: " + output_file, 12);
+	}
+	out << hwe_output_header() << endl;
 	// N<=46340 keeps the existing int midpoint numerator <=N*N<=INT_MAX.
 	// Each worker's probability array then has at most23171 doubles (185368B).
-	if (probe && all_genotypes_included && e->N_indv <= 46340 && count_workers > 0)
+	if (probe && (all_genotypes_included || direct_hwe_counts) &&
+		e->N_indv <= 46340 && count_workers > 0)
 	{
-		const unsigned int samples = e->N_indv;
-		auto work = [probe, samples](const char *bytes, size_t size, hwe_record_result &record)
-		{
-			record.counts_valid = probe(bytes, size, samples, record.counts);
-			record.statistics_valid = false;
-			if (!record.counts_valid) return;
-#if FLT_EVAL_METHOD == 0
-			// Extra-precision targets keep floating evaluation in the original
-			// serial path, without intermediate stores in a worker result.
-			const hwe_raw_counts &counts = record.counts;
-			hwe_numeric_result &statistics = record.statistics;
-			const unsigned int b11 = counts.hom_reference, b12 = counts.heterozygous, b22 = counts.hom_alternate;
-			const unsigned int non_missing = counts.reference + counts.alternate;
-			const double freq = counts.reference / (double)non_missing;
-			const double tot = b11 + b12 + b22;
-			statistics.expected_reference = freq * freq * tot;
-			statistics.expected_heterozygous = 2.0 * freq * (1.0-freq) * tot;
-			statistics.expected_alternate = (1.0-freq) * (1.0-freq) * tot;
-			const double exp_11 = statistics.expected_reference, exp_12 = statistics.expected_heterozygous,
-				exp_22 = statistics.expected_alternate;
-			statistics.chisq = ( (b11-exp_11)*(b11-exp_11) ) / exp_11
-				+ ( (b12-exp_12)*(b12-exp_12) ) / exp_12
-				+ ( (b22-exp_22)*(b22-exp_22) ) / exp_22;
-			record.statistics_valid = entry::SNPHWE_checked(b12, b11, b22,
-				statistics.p_hwe, statistics.p_low, statistics.p_high) == 0;
-#endif
-		};
 		auto commit = [&](const char *bytes, size_t size, const hwe_record_result &record)
 		{
+			// A pending row may refer to committed_line. Restore it before
+			// assigning the fallback row into that reusable buffer.
+			if (publish_validated(bytes, size, record)) return;
+			if (!record.filtered_counts_valid) restore_pending();
 			committed_line.assign(bytes, bytes+size);
 			process_row(committed_line, &record);
 		};
@@ -608,7 +769,20 @@ void variant_file::output_hwe(const parameters &params)
 		if (parallel) parallel->flush();
 		// Empty and oversized rows never enter the pool. In particular, an
 		// empty read on a failed gzip stream cannot grow an unbounded queue.
-		process_row(variant_line, NULL);
+		if (direct_hwe_counts && variant_line.size() <= hwe_parallel::batch_bytes)
+		{
+			hwe_record_result serial_counts = {};
+			serial_counts.last_in_batch = true;
+			try { work(variant_line.data(), variant_line.size(), serial_counts); }
+			catch (const std::exception &) {
+				serial_counts.counts_valid = serial_counts.statistics_valid = false;
+				serial_counts.filtered_counts_valid = false;
+				serial_counts.nonbiallelic_valid = serial_counts.metadata_valid = false;
+			}
+			if (!publish_validated(variant_line.data(), variant_line.size(), serial_counts))
+				process_row(variant_line, &serial_counts);
+		}
+		else process_row(variant_line, NULL);
 	}
 	if (parallel) parallel->flush();
 	parallel.reset();
@@ -962,8 +1136,6 @@ void variant_file::output_individuals_by_mean_depth(const parameters &params)
 
 	LOG.printLOG("Outputting Mean Depth by Individual\n");
 	string output_file = params.output_prefix + ".idepth";
-	const int input_workers = params.stats_threads > 1
-		? enable_parallel_input(params.stats_threads, output_file, params.stream_out) : 0;
 	streambuf * buf;
 	ofstream temp_out;
 	if (!params.stream_out)
@@ -1014,9 +1186,14 @@ void variant_file::output_individuals_by_mean_depth(const parameters &params)
 	// Complete ordinary rows need only their DP values. Batch sums are merged
 	// only while integer additions remain exact; other rows retain input order.
 	const depth_raw_probe probe = e->get_depth_raw_probe();
-	const bool direct_depth = probe && !params.stream_out && unfiltered_stats_records(params) &&
+	const bool filtered_depth = typeid(*e) == typeid(vcf_entry) && quality_depth_filters_only(params);
+	const bool direct_depth = probe && !params.stream_out &&
+		(unfiltered_stats_records(params) || filtered_depth) &&
 		meta_data.N_indv && meta_data.N_indv <= depth_parallel::batch_bytes;
-	if (direct_depth)
+	const bool folded = direct_depth && fold_individual_depth(params, output_file, filtered_depth, depth_sum, count);
+	const int input_workers = !folded && params.stats_threads > 1
+		? enable_parallel_input(params.stats_threads, output_file, params.stream_out) : 0;
+	if (!folded && direct_depth)
 	{
 		vector<char> saved_row;
 		const char *pending_row = NULL;
@@ -1028,13 +1205,16 @@ void variant_file::output_individuals_by_mean_depth(const parameters &params)
 			// the last complete row without parsing GT or changing diagnostics.
 			e->reset_span(pending_row, pending_size);
 			e->parse_full_entry(true);
+			if (filtered_depth) e->apply_filters(params);
 			pending_row = NULL;
 		};
 		const unsigned int samples = meta_data.N_indv;
-		auto prepare = [probe, samples](const char *bytes, size_t size,
+		auto prepare = [&, probe, samples, filtered_depth](const char *bytes, size_t size,
 			depth_record_result &record)
 		{
-			record.values_valid = probe(bytes, size, samples, record.depths);
+			record.values_valid = filtered_depth
+				? stats_filtered_depth_values(bytes, size, samples, params, record.depths)
+				: probe(bytes, size, samples, record.depths);
 			stats_site_fields site;
 			record.output_valid = record.values_valid && stats_site_probe(bytes, size, site, true);
 		};
@@ -1123,7 +1303,7 @@ void variant_file::output_individuals_by_mean_depth(const parameters &params)
 		}
 		if (parallel) parallel->flush();
 	}
-	else for_each_depth_record(e, params.stats_threads, input_workers, process_row);
+	else if (!folded) for_each_depth_record(e, params.stats_threads, input_workers, process_row);
 
 	for (unsigned int ui=0; ui<meta_data.N_indv; ui++)
 	{
@@ -1259,8 +1439,6 @@ void variant_file::output_indv_missingness(const parameters &params)
 
 	LOG.printLOG("Outputting Individual Missingness\n");
 	string output_file = params.output_prefix + ".imiss";
-	const int input_workers = params.stats_threads > 1
-		? enable_parallel_input(params.stats_threads, output_file, params.stream_out) : 0;
 
 	streambuf * buf;
 	ofstream temp_out;
@@ -1287,7 +1465,15 @@ void variant_file::output_indv_missingness(const parameters &params)
 	unsigned int complete_sites = 0;
 
 
-	stats_pending_entry pending(e);
+	// Keep the existing GT-only complete-sites shortcut for unfiltered runs.
+	// Filtered rows use bounded integer batches of per-sample missingness codes.
+	const bool filtered_records = typeid(*e) == typeid(vcf_entry) && !params.stream_out &&
+		quality_depth_filters_only(params) && meta_data.N_indv &&
+		std::numeric_limits<int>::digits <= 31 &&
+		meta_data.N_indv <= depth_parallel::batch_bytes/(sizeof(std::uint64_t)+sizeof(unsigned int));
+	vector<bool> included_samples;
+	if (filtered_records) included_samples = include_indv;
+	stats_pending_entry pending(e, filtered_records ? &params : NULL);
 	const bool format_in_workers = all_genotypes && unfiltered_stats_records(params);
 	const std::ios_base::fmtflags output_flags = out.flags();
 	const std::streamsize output_precision = out.precision();
@@ -1318,8 +1504,14 @@ void variant_file::output_indv_missingness(const parameters &params)
 			return;
 		N_kept_entries++;
 
-		e->parse_basic_entry(all_genotypes);
-		if (all_genotypes && try_get_counted_alleles(e, true, precomputed, allele_counts, non_missing) &&
+		// The original missingness calculation reads genotype IDs without
+		// parsing ALT. Inspect only canonical biallelic VCF rows before using
+		// the count shortcut, so it cannot introduce extra ALT warnings.
+		stats_site_fields site;
+		const bool count_biallelic = all_genotypes && (typeid(*e) != typeid(vcf_entry) ||
+			(!row.empty() && stats_site_probe(row.data(), row.size(), site)));
+		e->parse_basic_entry(count_biallelic);
+		if (count_biallelic && try_get_counted_alleles(e, true, precomputed, allele_counts, non_missing) &&
 			non_missing == 2*e->N_indv)
 		{
 			// Every included sample contributes one complete call. Apply this
@@ -1344,7 +1536,98 @@ void variant_file::output_indv_missingness(const parameters &params)
 			indv_N_tot[ui]++;
 		}
 	};
-	for_each_counted_record(params, e, input_workers, process_row, NULL, prepare, publish);
+	const bool folded = (filtered_records || (!params.stream_out && unfiltered_stats_records(params))) &&
+		fold_individual_missingness(params, output_file, indv_N_missing, indv_N_tot, indv_N_geno_filtered);
+	const int input_workers = !folded && params.stats_threads > 1
+		? enable_parallel_input(params.stats_threads, output_file, params.stream_out) : 0;
+	if (!folded && filtered_records)
+	{
+		const unsigned int samples = meta_data.N_indv;
+		auto prepare_missing = [&](const char *bytes, size_t size, depth_record_result &record)
+		{
+			record.values_valid = record.output_valid = false;
+			stats_site_fields site;
+			stats_filtered_counts counts;
+			if (probe_filtered_stats_record(bytes, size, params, included_samples, site, counts,
+				false, &record.depths.values))
+				record.values_valid = record.output_valid = true;
+		};
+		vector<char> fallback_row;
+		auto publish_missing = [&](const char *bytes, size_t size, const depth_record_result &record)
+		{
+			if (!record.values_valid || !record.output_valid || record.depths.values.size() != samples)
+			{
+				fallback_row.assign(bytes, bytes+size);
+				process_row(fallback_row, NULL);
+				return;
+			}
+			// Retain the predecessor before changing counters: a later short row
+			// may inherit FORMAT and sample text from this complete record.
+			pending.remember(bytes, size, record.last_in_batch);
+			++N_entries;
+			++N_kept_entries;
+			for (unsigned int sample=0; sample<samples; ++sample)
+			{
+				if (!included_samples[sample]) continue;
+				const int code = record.depths.values[sample];
+				if (code < 0) ++indv_N_geno_filtered[sample];
+				else
+				{
+					++indv_N_tot[sample];
+					indv_N_missing[sample] += static_cast<unsigned int>(code);
+				}
+			}
+		};
+		auto publish_missing_batch = [&](const char *last_row, size_t last_size,
+			size_t row_count, const depth_batch_totals &totals)
+		{
+			// The generic integer reducer sums 0/1 codes and counts nonnegative
+			// codes. Thus its sums are missing calls and its counts are kept calls.
+			if (totals.sums.size() != samples || totals.counts.size() != samples) return false;
+			for (unsigned int sample=0; sample<samples; ++sample)
+				if (included_samples[sample] && (totals.counts[sample] > row_count ||
+					totals.sums[sample] > totals.counts[sample])) return false;
+			pending.remember(last_row, last_size, true);
+			for (unsigned int sample=0; sample<samples; ++sample)
+			{
+				if (!included_samples[sample]) continue;
+				// These are the original unsigned counters. Batched additions retain
+				// their modulo arithmetic; the final floating division is unchanged.
+				indv_N_missing[sample] += static_cast<unsigned int>(totals.sums[sample]);
+				indv_N_tot[sample] += totals.counts[sample];
+				indv_N_geno_filtered[sample] += static_cast<unsigned int>(row_count)-totals.counts[sample];
+			}
+			N_entries += static_cast<unsigned int>(row_count);
+			N_kept_entries += static_cast<unsigned int>(row_count);
+			return true;
+		};
+		std::unique_ptr<depth_parallel> parallel;
+		const int workers = params.stats_threads-1-input_workers;
+		if (workers > 0)
+		{
+			try { parallel.reset(new depth_parallel(workers, 2*params.stats_threads, samples,
+				prepare_missing, publish_missing, publish_missing_batch)); }
+			catch (const std::exception &) { /* Retain the same ordered serial path. */ }
+		}
+		vector<char> row;
+		depth_record_result record = {};
+		record.last_in_batch = true;
+		while (!eof())
+		{
+			get_entry(row);
+			if (parallel && parallel->append(row)) continue;
+			if (parallel) parallel->flush();
+			if (!row.empty() && row.size() <= depth_parallel::batch_bytes)
+			{
+				try { prepare_missing(row.data(), row.size(), record); }
+				catch (...) { record.values_valid = record.output_valid = false; }
+				publish_missing(row.data(), row.size(), record);
+			}
+			else process_row(row, NULL);
+		}
+		if (parallel) parallel->flush();
+	}
+	else if (!folded) for_each_counted_record(params, e, input_workers, process_row, NULL, prepare, publish);
 
 	for (ui=0; ui<meta_data.N_indv; ui++)
 	{
@@ -1368,6 +1651,7 @@ void variant_file::output_site_missingness(const parameters &params)
 	LOG.printLOG("Outputting Site Missingness\n");
 
 	string output_file = params.output_prefix + ".lmiss";
+	if (output_stats_ranges(params, output_file, stats_output_kind::site_missing)) return;
 	const int input_workers = params.stats_threads > 1
 		? enable_parallel_input(params.stats_threads, output_file, params.stream_out) : 0;
 
@@ -1389,26 +1673,30 @@ void variant_file::output_site_missingness(const parameters &params)
 	pair<int, int> alleles;
 	entry *e = get_entry_object();
 	const bool all_genotypes = can_count_all_genotypes(params, *e);
-	vector<int> allele_counts;
-	unsigned int non_missing;
 
 	out << "CHR\tPOS\tN_DATA\tN_GENOTYPE_FILTERED\tN_MISS\tF_MISS" << endl;
 
 
 	const bool filtered_records = typeid(*e) == typeid(vcf_entry) && quality_depth_filters_only(params);
+	const bool scan_records = filtered_records || (typeid(*e) == typeid(vcf_entry) &&
+		!params.stream_out && unfiltered_stats_records(params));
 	const vector<bool> included_samples(include_indv);
-	stats_pending_entry pending(e, filtered_records ? &params : NULL);
+	// This owner restores only kept GT state; the upstream path does not read ALT.
+	stats_pending_entry pending(e, &params);
 	const bool format_in_workers = all_genotypes && unfiltered_stats_records(params);
+	const bool prepared_only = scan_records && !all_genotypes;
+	const hwe_raw_probe raw_probe = format_in_workers ? e->get_hwe_raw_probe() : NULL;
 	const std::ios_base::fmtflags output_flags = out.flags();
 	const std::streamsize output_precision = out.precision();
 	const std::locale output_locale = out.getloc();
 	auto prepare = [&](const char *bytes, size_t size, hwe_record_result &record)
 	{
-		if (filtered_records)
-			format_filtered_missingness_record(bytes, size, params, included_samples, record,
-				output_flags, output_precision, output_locale);
-		else if (format_in_workers)
+		record.output_valid = false;
+		if (format_in_workers)
 			format_stats_record(bytes, size, record, stats_output_kind::site_missing, false,
+				output_flags, output_precision, output_locale);
+		if (scan_records && !record.output_valid)
+			format_filtered_missingness_record(bytes, size, params, included_samples, record,
 				output_flags, output_precision, output_locale);
 	};
 	auto publish = [&](const char *bytes, size_t size, const hwe_record_result &record)
@@ -1424,9 +1712,11 @@ void variant_file::output_site_missingness(const parameters &params)
 
 	auto process_row = [&](const vector<char> &row, const hwe_record_result *precomputed)
 	{
-		if (filtered_records && !precomputed) {
+		if (scan_records && !precomputed) {
 			hwe_record_result prepared = {};
 			prepared.last_in_batch = true;
+			if (raw_probe)
+				prepared.counts_valid = raw_probe(row.data(), row.size(), meta_data.N_indv, prepared.counts);
 			prepare(row.data(), row.size(), prepared);
 			if (publish(row.data(), row.size(), prepared)) return;
 		}
@@ -1438,18 +1728,17 @@ void variant_file::output_site_missingness(const parameters &params)
 			return;
 		N_kept_entries++;
 
-		e->parse_basic_entry(all_genotypes);
-		const bool complete = all_genotypes &&
-			try_get_counted_alleles(e, true, precomputed, allele_counts, non_missing) &&
-			non_missing == 2*e->N_indv;
-		if (!complete) e->parse_kept_genotype_entries(true);
+		// Preserve upstream diagnostics: site missingness does not need ALT.
+		// Eligible raw and rich FORMAT rows were already handled above.
+		e->parse_basic_entry();
+		e->parse_kept_genotype_entries(true);
 
 		site_N_missing = 0;
-		site_N_tot = complete ? 2*e->N_indv : 0;
+		site_N_tot = 0;
 		site_N_geno_filtered = 0;
 		// Incomplete, filtered, non-biallelic and other-format records retain
 		// the legacy ploidy/phase rules, including phased missing calls.
-		for (ui=0; !complete && ui<meta_data.N_indv; ui++)
+		for (ui=0; ui<meta_data.N_indv; ui++)
 		{
 			if (include_indv[ui] == false)
 				continue;
@@ -1480,7 +1769,7 @@ void variant_file::output_site_missingness(const parameters &params)
 		out << e->get_CHROM() << "\t" << e->get_POS() << "\t" << site_N_tot << "\t" << site_N_geno_filtered << "\t";
 		out << site_N_missing << "\t" << double(site_N_missing) / double(site_N_tot) << endl;
 	};
-	for_each_counted_record(params, e, input_workers, process_row, NULL, prepare, publish, filtered_records);
+	for_each_counted_record(params, e, input_workers, process_row, NULL, prepare, publish, prepared_only);
 	delete e;
 }
 
@@ -4726,6 +5015,7 @@ void variant_file::output_per_site_nucleotide_diversity(const parameters &params
 
 	LOG.printLOG("Outputting Per-Site Nucleotide Diversity Statistics...\n");
 	string output_file = params.output_prefix + ".sites.pi";
+	if (output_stats_ranges(params, output_file, stats_output_kind::site_pi)) return;
 	const int input_workers = params.stats_threads > 1
 		? enable_parallel_input(params.stats_threads, output_file, params.stream_out) : 0;
 	streambuf * buf;
@@ -4746,15 +5036,24 @@ void variant_file::output_per_site_nucleotide_diversity(const parameters &params
 	const bool all_genotypes = can_count_all_genotypes(params, *e);
 	vector<int> allele_counts;
 
-	stats_pending_entry pending(e);
+	const bool scan_records = typeid(*e) == typeid(vcf_entry) && !params.stream_out &&
+		(unfiltered_stats_records(params) || quality_depth_filters_only(params));
+	stats_pending_entry pending(e, scan_records ? &params : NULL, scan_records);
 	const bool format_in_workers = all_genotypes && unfiltered_stats_records(params);
+	const bool prepared_only = scan_records && !all_genotypes;
+	const hwe_raw_probe raw_probe = format_in_workers ? e->get_hwe_raw_probe() : NULL;
 	const std::ios_base::fmtflags output_flags = out.flags();
 	const std::streamsize output_precision = out.precision();
 	const std::locale output_locale = out.getloc();
 	auto prepare = [&](const char *bytes, size_t size, hwe_record_result &record)
 	{
+		record.output_valid = false;
 		if (format_in_workers)
 			format_stats_record(bytes, size, record, stats_output_kind::site_pi, params.suppress_allele_output,
+				output_flags, output_precision, output_locale);
+		if (scan_records && !record.output_valid)
+			format_filtered_count_record(bytes, size, params, include_indv, record,
+				stats_output_kind::site_pi, params.suppress_allele_output,
 				output_flags, output_precision, output_locale);
 	};
 	auto publish = [&](const char *bytes, size_t size, const hwe_record_result &record)
@@ -4770,6 +5069,14 @@ void variant_file::output_per_site_nucleotide_diversity(const parameters &params
 
 	auto process_row = [&](const vector<char> &row, const hwe_record_result *precomputed)
 	{
+		if (scan_records && !precomputed) {
+			hwe_record_result prepared = {};
+			prepared.last_in_batch = true;
+			if (raw_probe)
+				prepared.counts_valid = raw_probe(row.data(), row.size(), meta_data.N_indv, prepared.counts);
+			prepare(row.data(), row.size(), prepared);
+			if (publish(row.data(), row.size(), prepared)) return;
+		}
 		pending.restore();
 		e->reset(row);
 		N_entries += e->apply_filters(params);
@@ -4806,7 +5113,7 @@ void variant_file::output_per_site_nucleotide_diversity(const parameters &params
 
 		out << e->get_CHROM() << "\t" << e->get_POS() << "\t" << pi << endl;
 	};
-	for_each_counted_record(params, e, input_workers, process_row, NULL, prepare, publish);
+	for_each_counted_record(params, e, input_workers, process_row, NULL, prepare, publish, prepared_only);
 	delete e;
 }
 

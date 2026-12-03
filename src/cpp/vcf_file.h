@@ -35,6 +35,15 @@ protected:
 	~vcf_file();
 
 private:
+	bool output_stats_ranges(const parameters &, const string &, stats_output_kind, const counted_processor &) override;
+	bool stats_range_start(const parameters &, const string &, int64_t &start);
+	template <typename Slot, typename Process, typename Commit>
+	bool fold_individual_records(const parameters &, const string &, Process process, Commit commit);
+	bool fold_individual_depth(const parameters &, const string &, bool, vector<double> &, vector<int> &) override;
+	bool fold_individual_missingness(const parameters &, const string &,
+		vector<unsigned int> &, vector<unsigned int> &, vector<unsigned int> &) override;
+	bool have_stats_snapshot, stats_consumed;
+	struct stat stats_snapshot;
 	parallel_bgzf_input *parallel_input;
 	native_gzip_reader *native_input;
 	int enable_parallel_input(int thread_budget, const string &output_path, bool output_stream) override;

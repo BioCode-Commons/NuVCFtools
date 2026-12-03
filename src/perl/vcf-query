@@ -207,6 +207,13 @@ sub read_data
         return;
     }
 
+    my $native=native_site_query($opts);
+    die $$native if ref($native);
+    return if $native;
+    # Worker spooling changes pipe signals and device write diagnostics.
+    # Keep those destinations on the existing in-process reader.
+    my $workers = query_output_workers($opts);
+#line 210
     my %args = ( print_header=>1 );
     if ( $$opts{region} ) { $args{region} = $$opts{region}; }
     if ( exists($$opts{file}) ) { $args{file} = $$opts{file}; }
@@ -226,15 +233,46 @@ sub read_data
     # The hash opts will be filled with the keys 'before','repeat','after' with formatting information
     parse_format($opts);
     my $simple_repeat = simple_genotype_repeat($$opts{repeat}); my $packed_query = packed_query_layout($vcf,$opts,$simple_repeat,\@sample_idxs);
+    my $projection = selected_query_layout($vcf,$opts,\@sample_idxs);
+    my $rich_repeat = $$opts{reuse_sample_templates} ? undef : rich_genotype_repeat($$opts{repeat});
+    # Perl's fatal-error status depends on the input stream. Keep it with the
+    # record, since capture handles and worker forks perform their own I/O.
+    my ($input_errno,$input_status) = (0+$!,0+$?);
+    my $reader = sub {
+        ($!,$?) = ($input_errno,$input_status);
+        my $line = $vcf->next_line();
+        ($input_errno,$input_status) = (0+$!,0+$?);
+        return $line;
+    };
+    my $batch_bytes = $$opts{worker_batch_bytes} || 4194304;
+    my $number_lines = $workers > 1;
+    my $next = $number_lines
+        ? NuOrderedWorkers::prepared_line_batches($reader,sub { [$_[0],$.,$input_errno,$input_status] },$batch_bytes)
+        : NuOrderedWorkers::line_batches($reader,$batch_bytes);
+#line 229
     NuOrderedWorkers::run(
-        workers=>$$opts{workers} || 1,
-        next=>NuOrderedWorkers::line_batches(sub { $vcf->next_line() }, $$opts{worker_batch_bytes} || 4194304),
+        workers=>$workers,
+        next=>$next,
         work=>sub {
         my ($batch) = @_;
+        # A worker can inherit the input handle several lines ahead of this
+        # batch. Keep Perl's warning location tied to the row being rendered.
+        local $.;
+        if ($number_lines) { local $!; my $position = tell($$vcf{fh}); }
         for my $item (@$batch) {
         my $line = NuOrderedWorkers::take_prepared_value($item);
         next unless defined $line;
-        my $packed_tail; my $x = packed_query_columns($vcf,$line,$packed_query,\$packed_tail);
+        if ($number_lines)
+        {
+            ($.,$!,$?) = @$line[1,2,3];
+            $line = $$line[0];
+        }
+        else { ($!,$?) = ($input_errno,$input_status); }
+#line 237
+        my $packed_tail;
+        my $x = $projection ? selected_query_columns($vcf,$line,$projection) : undef;
+        $x ||= packed_query_columns($vcf,$line,$packed_query,\$packed_tail);
+#line 238
 
         my $rendered = "";
         # Fill everything what comes before the repeat []
@@ -251,11 +289,26 @@ sub read_data
                 }
             }
             for (my $i=0; $i<@out; $i++) { if (!defined($out[$i])) { $out[$i]='.'; } }
-            $rendered .= join('',@out);
+            print join('',@out);
+        }
+
+        # With Perl's optional output separator, even empty sample prints
+        # are observable. Keep this unusual site-only case on legacy prints.
+        if (defined($\) && $$opts{before}{format}
+            && !$$opts{repeat}{format} && !$$opts{after}{format})
+        {
+            print '' for @sample_idxs;
+            print '' if $$opts{after};
+            next;
         }
 
         # Fill the repeaty stuff (the sample columns)
         my $simple = defined($packed_tail) ? render_packed_query_tail($simple_repeat,$x,$packed_tail) : render_simple_genotypes($simple_repeat,$x,\@sample_idxs);
+        if (!defined($simple) && !defined($packed_tail) && $rich_repeat)
+        {
+            $simple = render_rich_genotypes($rich_repeat,$vcf,$x,\@sample_idxs,\@cols);
+        }
+#line 259
         if ( defined $simple ) { $rendered .= $simple; }
         elsif ( $$opts{repeat}{format} )
         {
@@ -264,10 +317,17 @@ sub read_data
             my (@repeats,@groups,@group_sizes,%by_sample_field);
             if ( $$opts{reuse_sample_templates} )
             {
+                my $gt_index = exists($$opts{repeat}{idx}{GT}) ? $vcf->get_tag_index($$x[8],'GT',':') : -1;
                 for (my $i=0; $i<@sample_idxs; $i++)
                 {
                     my $text = $$x[$sample_idxs[$i]];
                     my $first = defined($text) ? $by_sample_field{$text} : undef;
+                    if (defined($first) && $gt_index >= 0)
+                    {
+                        # Repeat decoding when it can warn once per original sample.
+                        $first = undef unless quiet_query_gt($vcf->get_field($text,$gt_index));
+                    }
+#line 273
                     if ( defined($first) )
                     {
                         push @repeats,$repeats[$first];
@@ -322,18 +382,22 @@ sub read_data
                     {
                         my $sample_field = $$x[$sample_idxs[$i]];
                         my $value;
-                        if ( exists($values_by_sample_field{$sample_field}) )
+                        if ( defined($sample_field) && exists($values_by_sample_field{$sample_field}) )
                         {
                             $value = $values_by_sample_field{$sample_field};
                         }
                         else
                         {
+                            my $cacheable = defined $sample_field;
                             $value = $vcf->get_field($sample_field,$fmt_idx);
                             if ( $fieldname eq 'GT' )
                             {
+                                # Malformed calls may issue a diagnostic for every sample.
+                                $cacheable = 0 unless quiet_query_gt($value);
                                 $value = $vcf->decode_genotype($$x[3],\@alt,$value);
                             }
-                            $values_by_sample_field{$sample_field} = $value;
+                            $values_by_sample_field{$sample_field} = $value if $cacheable;
+#line 337
                         }
                         $repeats[$i][$idx] = $value;
                     }
@@ -378,6 +442,7 @@ sub read_data
             }
         }
 
+        print $rendered;
         # Fill everything what comes after the repeat ([])
         if ( $$opts{after}{format} )
         {
@@ -392,9 +457,8 @@ sub read_data
                 }
             }
             for (my $i=0; $i<@out; $i++) { if (!defined($out[$i])) { $out[$i]='.'; } }
-            $rendered .= join('',@out);
+            print join('',@out);
         }
-        print $rendered;
         }
         return;
     });
@@ -666,4 +730,415 @@ sub render_packed_query_tail
     my $separator = $$repeat{after}.$$repeat{before};
     $tail =~ s/\t/$separator/g unless $separator eq "\t";
     return $$repeat{before}.$tail.$$repeat{after};
+}
+
+# Compile only the rich sample templates for which a single split can replace
+# repeated per-tag walks through the same FORMAT column.
+sub rich_genotype_repeat
+{
+    my ($repeat) = @_;
+    return undef unless $repeat && ref($$repeat{format}) eq 'ARRAY'
+        && ref($$repeat{idx}) eq 'HASH';
+    my @fields = sort keys %{$$repeat{idx}};
+    return undef unless grep { $_ eq 'DP' || $_ eq 'GQ' } @fields;
+    return undef if grep { !/\A(?:DP|GQ|GT|GTR|SAMPLE)\z/ } @fields;
+    return { template => [@{$$repeat{format}}], idx => {%{$$repeat{idx}}},
+        fields => \@fields };
+}
+
+sub render_rich_genotypes
+{
+    my ($plan,$vcf,$x,$sample_idxs,$cols) = @_;
+    return undef unless defined($$x[8]);
+    my $format = $$x[8];
+    if (!defined($$plan{last_format}) || $$plan{last_format} ne $format)
+    {
+        $$plan{last_format} = $format;
+        $$plan{layout} = undef;
+        return undef unless $format =~ /\AGT(?::[A-Za-z_][A-Za-z0-9_.]*)+\z/;
+        my %seen;
+        for my $field (split(/:/,$format)) { return undef if $seen{$field}++; }
+        my @fill;
+        my $last = -1;
+        for my $field (@{$$plan{fields}})
+        {
+            next if $field eq 'SAMPLE';
+            my $index = $vcf->get_tag_index($format,$field eq 'GTR' ? 'GT' : $field,':');
+            next if $index < 0;
+            push @fill, [$$plan{idx}{$field},$index,$field eq 'GT'];
+            $last = $index if $index > $last;
+        }
+        $$plan{layout} = { fill => \@fill, last => $last };
+        $$plan{layout}{pair} = compile_depth_quality_pair($plan,\@fill);
+    }
+    my $layout = $$plan{layout};
+    return undef unless $layout;
+    if ($$layout{pair})
+    {
+        my $rendered = render_depth_quality_pair($$layout{pair},$x,$sample_idxs);
+        return $rendered if defined $rendered;
+    }
+
+    my (@alt,%decoded);
+    if (exists $$plan{idx}{GT})
+    {
+        return undef unless defined($$x[3]) && defined($$x[4]);
+        @alt = split(/,/,$$x[4]);
+    }
+    my $rendered = '';
+    my $sample_slot = $$plan{idx}{SAMPLE};
+    for (my $i=0; $i<@$sample_idxs; ++$i)
+    {
+        my $sample = $$x[$$sample_idxs[$i]];
+        return undef unless defined $sample;
+        # A positive limit keeps trailing empty fields. get_field('',0)
+        # also preserves an empty first field, whereas split returns no fields.
+        my @values = $$layout{last} < 0 ? ()
+            : length($sample) ? split(/:/,$sample,$$layout{last}+2) : ('');
+        my @template = @{$$plan{template}};
+        for my $fill (@{$$layout{fill}})
+        {
+            my ($slot,$index,$decode) = @$fill;
+            my $value = defined($values[$index]) ? $values[$index] : '.';
+            if ($decode)
+            {
+                if (!exists $decoded{$value})
+                {
+                    return undef unless $value =~ /\A([0-9.])(?:[\/|]([0-9.]))?\z/;
+                    my ($first,$second) = ($1,$2);
+                    for my $allele ($first,$second)
+                    {
+                        next unless defined($allele) && $allele ne '.';
+                        return undef if $allele > @alt;
+                    }
+                    $decoded{$value} = $vcf->decode_genotype($$x[3],\@alt,$value);
+                }
+                $value = $decoded{$value};
+            }
+            $template[$slot] = $value;
+        }
+        $template[$sample_slot] = $$cols[$i] if defined $sample_slot;
+        $rendered .= join('',@template);
+    }
+    return $rendered;
+}
+
+# Compile the literal parts of a two-tag template once per FORMAT layout.
+# Repeated tags use the slots chosen by the original query parser.
+sub compile_depth_quality_pair
+{
+    my ($plan,$fill) = @_;
+    my ($dp,$gq) = @{$$plan{idx}}{qw(DP GQ)};
+    return unless @{$$plan{fields}} == 2 && defined($dp) && defined($gq);
+    my %column = map { $$_[0] => $$_[1] } @$fill;
+    return unless exists($column{$dp}) && exists($column{$gq});
+    my ($left,$right) = sort { $a <=> $b } ($dp,$gq);
+    my ($first,$last) = sort { $a <=> $b } ($column{$dp},$column{$gq});
+    return unless $last == $first+1 && $first >= 1 && $first <= 3;
+
+    my @template = @{$$plan{template}};
+    return {
+        pattern => qr/\A(?:[^:]*:){$first}([^:]*):([^:]*)(?=:|\z)/,
+        before => join('',@template[0..$left-1]),
+        between => join('',@template[$left+1..$right-1]),
+        after => join('',@template[$right+1..$#template]),
+        swap => $column{$left} != $first,
+    };
+}
+
+sub render_depth_quality_pair
+{
+    my ($pair,$row,$indices) = @_;
+    my ($pattern,$before,$between,$after,$swap) = @{$pair}{qw(pattern before between after swap)};
+    my $out = '';
+    for my $index (@$indices)
+    {
+        my $sample = $$row[$index];
+        return unless defined($sample) && $sample =~ $pattern;
+        my ($first,$second) = ($1,$2);
+        $out .= $swap ? $before.$second.$between.$first.$after
+                      : $before.$first.$between.$second.$after;
+    }
+    return $out;
+}
+
+# A sparse sample selection needs the fixed site columns and the explicitly
+# referenced samples. Keep original indexes so repeated names and output order
+# are still handled by the ordinary formatter.
+sub selected_query_layout
+{
+    my ($vcf,$opts,$samples) = @_;
+    return unless @{$$vcf{columns}} > 9;
+    my $reader = $vcf->can('next_data_array');
+    return unless $reader && ($reader == \&Vcf::next_data_array || $reader == \&Vcf4_1::next_data_array);
+    my %needed;
+    for my $section ($$opts{before},$$opts{after})
+    {
+        for my $key (keys %{$$section{idx} || {}})
+        {
+            my $column = $$vcf{has_column}{$key};
+            $needed{$column-1} = 1 if defined($column) && $column > 9;
+        }
+    }
+    # A template with only site fields never reads a genotype. An empty
+    # projection uses the same checked first nine columns as sparse queries.
+    return [] unless $$opts{repeat}{format} || %needed;
+    return unless defined($$opts{columns}) && length($$opts{columns});
+    $needed{$_} = 1 for grep { $_ >= 9 } @$samples;
+    # Dense selections benefit from Perl's built-in split over the whole row.
+    return unless %needed && 4*keys(%needed) <= @{$$vcf{columns}}-9;
+    my (@steps,$next);
+    $next = 9;
+    for my $column (sort { $a <=> $b } keys %needed)
+    {
+        my $gap = $column-$next;
+        my $remainder = $gap % 64;
+        push @steps, [$column,int($gap/64),qr/\G(?:[^\t\n]*\t){$remainder}([^\t\n]*)(?:\t|\n\z)/];
+        $next = $column+1;
+    }
+    return \@steps;
+}
+
+sub selected_query_columns
+{
+    my ($vcf,$line,$steps) = @_;
+    return unless defined($line) && !ref($line) && !utf8::is_utf8($line) && length($line) <= 1048576
+        && defined($/) && !ref($/) && $/ eq "\n" && substr($line,-1) eq "\n";
+    my @columns;
+    pos($line) = 0;
+    for (1..9)
+    {
+        return unless $line =~ /\G([^\t\n]*)\t/gc;
+        push @columns,$1;
+    }
+    # Keep any malformed symbolic ALT on the original diagnostic path.
+    return if index($columns[4],'<') >= 0;
+    for my $step (@$steps)
+    {
+        my ($column,$blocks,$pattern) = @$step;
+        # Bounded groups keep regex state small even for a distant sample.
+        for (1..$blocks) { return unless $line =~ /\G(?:[^\t\n]*\t){64}/gc; }
+        return unless $line =~ /$pattern/gc;
+        $columns[$column] = $1;
+    }
+    # The existing reader retains version-specific REF/ALT case handling.
+    return $vcf->next_data_array(\@columns);
+}
+
+sub quiet_query_gt
+{
+    my ($gt) = @_;
+    return defined($gt) && $gt =~ /\A(?:[0-9]+|\.)(?:[|\/](?:[0-9]+|\.))*\z/;
+}
+
+# Native range projection is an optional transaction for local BGZF files.
+# Header diagnostics, unusual templates, pipes and special destinations retain
+# the original reader. No speculative work writes to the user's output.
+sub native_query_helper
+{
+    require FindBin;
+    for my $path ("$FindBin::RealBin/nuvcf-query-native",
+        "$FindBin::RealBin/../libexec/nuvcf-query-native",
+        "$FindBin::RealBin/../cpp/nuvcf-query-native")
+    {
+        return $path if -x $path;
+    }
+    return;
+}
+
+sub query_output_workers
+{
+    my ($opts)=@_;
+    local ($!,$?,$@,$.);
+    my $workers=$$opts{workers} || 1;
+    return 1 if $workers==1 || defined($\) || !-f STDOUT;
+    # Linux exposes the soft limit without an optional Perl dependency.
+    # Otherwise use the bundled helper; an unknown limit stays in-process.
+    if (open(my $limits,'<','/proc/self/limits'))
+    {
+        while (my $line=<$limits>)
+        {
+            if ($line=~/^Max file size\s+(\S+)/)
+            {
+                my $unlimited=$1 eq 'unlimited';
+                close($limits);
+                return $unlimited ? $workers : 1;
+            }
+        }
+        close($limits);
+    }
+    my $unlimited=eval {
+        require POSIX;
+        my $helper=native_query_helper();
+        $helper && native_query_call($helper,'unlimited-files');
+    };
+    return $unlimited ? $workers : 1;
+}
+
+sub native_query_call
+{
+    my ($helper,@args)=@_;
+    my $pid=fork();
+    return 0 unless defined $pid;
+    if (!$pid)
+    {
+        open(STDERR,'>','/dev/null') or POSIX::_exit(127);
+        exec {$helper} $helper,@args or POSIX::_exit(127);
+    }
+    return waitpid($pid,0)==$pid && $?==0;
+}
+
+# A sealed private part and a regular stdout can sometimes be copied by the
+# filesystem directly. Custom output layers still need Perl's normal print.
+sub native_query_copy_number
+{
+    return undef unless $^O eq 'linux';
+    local ($@,$!,$?);
+    local $SIG{__WARN__}=sub { die @_ };
+    return eval {
+        return undef unless join(',',PerlIO::get_layers(STDOUT)) eq 'unix,perlio';
+        require 'syscall.ph';
+        &SYS_copy_file_range();
+    };
+}
+
+sub native_site_query
+{
+    my ($opts)=@_;
+    local ($!,$?,$@,$.);
+    return 0 if $ENV{NUVCFTOOLS_DISABLE_NATIVE} || exists($ENV{MAX_VCF_LINE_LEN})
+        || exists($ENV{GZIP}) || defined($\) || select() ne "main::STDOUT" || !defined($/) || ref($/) || $/ ne "\n"
+        || ${^UNICODE} || exists($ENV{PERLIO}) || exists($ENV{PERL5OPT});
+    return 0 if $$opts{region} || $$opts{list_columns} || $$opts{use_old_method}
+        || !defined($$opts{file}) || $$opts{file}=~/\A-/ || $$opts{file} !~ m{\A[A-Za-z0-9_./-]+[.]gz\z}i
+        || !-f $$opts{file} || !-r $$opts{file};
+    # Keeping pipes on the original path preserves prompt downstream closure.
+    # Do not speculate when STDOUT already contains data or has custom layers.
+    return 0 unless -f STDOUT && tell(STDOUT)==0 && -s STDOUT==0;
+    return 0 unless defined($$opts{format_string}) && !utf8::is_utf8($$opts{format_string})
+        && length($$opts{format_string})<=8192;
+    my ($directory,@files);
+    my $warning='';
+    {
+        local $SIG{__WARN__}=sub { $warning.=join('',@_); };
+        local $SIG{__DIE__};
+        my $ready=eval {
+            require FindBin;
+            require File::Temp;
+            require POSIX;
+            require IO::Handle;
+            my $helper=native_query_helper();
+            return 0 unless $helper;
+            $directory=File::Temp->newdir('nuvcf-query-XXXXXXXX',TMPDIR=>1,CLEANUP=>1);
+            my $dir="$directory";
+            return 0 unless native_query_call($helper,'prepare',$$opts{file},$dir);
+            open(my $header,'<',"$dir/header") or return 0;
+            my $vcf=Vcf->new(file=>$$opts{file},fh=>$header,print_header=>1);
+            $vcf->parse_header();
+            my $reader=$vcf->can('next_data_array');
+            return 0 unless $reader && ($reader==\&Vcf::next_data_array
+                || $reader==\&Vcf4_1::next_data_array)
+                && ($$vcf{version} || '')=~/\A4[.][012]\z/;
+            my %probe=%$opts;
+            $probe{vcf}=$vcf;
+            my @columns=split(/,/,$$opts{columns});
+            @columns=@{get_columns($vcf)} unless @columns;
+            my @sample_indexes=get_sample_idxs($vcf,@columns);
+            parse_format(\%probe);
+            return 0 if $warning || keys %{$probe{after}{idx} || {}};
+            my @layout=map { 'L'.unpack('H*',$_) } @{$probe{before}{format} || []};
+            for my $field (keys %{$probe{before}{idx} || {}})
+            {
+                return 0 if $field eq 'LINE' || $field=~m{\AINFO/};
+                my $column=$$vcf{has_column}{$field};
+                next unless defined $column;
+                return 0 if $column<1 || $column>8;
+                $layout[$probe{before}{idx}{$field}]='C'.($column-1);
+            }
+            if (my $repeat = $probe{repeat}{format})
+            {
+                # A file keeps large sample selections out of exec's argv limit.
+                # Other orders and translated genotypes retain the Perl renderer.
+                my $previous = 8;
+                open(my $sample_file,'>',"$dir/samples") or return 0;
+                for my $index (@sample_indexes)
+                {
+                    return 0 if $index <= $previous;
+                    print {$sample_file} "$index\n" or return 0;
+                    $previous = $index;
+                }
+                close($sample_file) or return 0;
+                my @repeat_layout = map { 'L'.unpack('H*',$_) } @$repeat;
+                for my $field (keys %{$probe{repeat}{idx}})
+                {
+                    return 0 unless $field =~ /\A(?:GTR|DP|GQ)\z/;
+                    $repeat_layout[$probe{repeat}{idx}{$field}] = $field;
+                }
+                push @layout, 'REPEAT', @repeat_layout, 'END',
+                    map { 'L'.unpack('H*',$_) } @{$probe{after}{format} || []};
+            }
+            elsif ($probe{after}{format}) { return 0; }
+            close($header) or return 0;
+            my $uppercase=$reader==\&Vcf4_1::next_data_array && !$$vcf{assume_uppercase};
+            return 0 unless native_query_call($helper,'project-raw',$$opts{file},$dir,
+                $$opts{workers} || 1,$uppercase ? 1 : 0,@layout);
+            open(my $manifest,'<',"$dir/manifest") or return 0;
+            my $expected=0;
+            while (my $line=<$manifest>)
+            {
+                return 0 unless $line=~/\A([0-9]+) ([0-9]+) ([0-9]+)\n\z/ && $1==$expected++;
+                my ($index,$bytes,$records)=($1,$2,$3);
+                open(my $file,'<',"$dir/part-$index") or return 0;
+                binmode($file) or return 0;
+                return 0 unless -s $file==$bytes;
+                # The helper flushed every private file and verified its size
+                # before sealing the manifest. Hold this inode until publication.
+                unlink("$dir/part-$index") or return 0;
+                push @files,[$file,$bytes];
+            }
+            return 0 unless close($manifest) && @files==2*($$opts{workers} || 1)+1;
+            return 0 if $warning;
+            1;
+        };
+        return 0 unless $ready && !$warning;
+    }
+    # STDOUT was admitted only as an empty regular file. If private staging
+    # fails after publication starts, rewind it before returning to the reader.
+    # Never erase an actual output error or replay an irreversible prefix.
+    my $copy_number=native_query_copy_number();
+    for my $part (@files)
+    {
+        my ($file,$bytes)=@$part;
+        while ($bytes)
+        {
+            if (defined $copy_number)
+            {
+                my $chunk=$bytes<134217728 ? $bytes : 134217728;
+                my $n=syscall($copy_number,fileno($file),0,fileno(STDOUT),0,$chunk,0);
+                if ($n>0)
+                {
+                    $bytes-=$n;
+                    next;
+                }
+                # Unsupported filesystems, cross-device copies and interrupted
+                # copies continue from the current kernel offsets. These
+                # handles have no buffered Perl input or output at this point.
+                undef $copy_number;
+            }
+            my $count=read($file,my $text,$bytes<1048576 ? $bytes : 1048576);
+            unless (defined($count) && $count>0)
+            {
+                return 0 if !STDOUT->error() && seek(STDOUT,0,0)
+                    && !STDOUT->error() && truncate(STDOUT,0)
+                    && seek(STDOUT,0,0) && !STDOUT->error()
+                    && tell(STDOUT)==0 && -s STDOUT==0;
+                my $error="Could not read native query staging data.\n";
+                return \$error;
+            }
+            print $text;
+            $bytes-=$count;
+        }
+        close($file);
+    }
+    return 1;
 }

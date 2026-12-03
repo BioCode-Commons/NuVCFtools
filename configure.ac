@@ -114,6 +114,48 @@ AS_IF([test "x$with_zlib_ng" != "xno"], [
 AC_SUBST([ZLIB_NG_CFLAGS])
 AC_SUBST([ZLIB_NG_LIBS])
 
+# Select the whole-member decoder independently of the streaming gzip reader.
+AC_ARG_WITH([libdeflate],
+    AS_HELP_STRING([--with-libdeflate@<:@=auto|yes|no@:>@], [use libdeflate to read complete BGZF members (default: auto)]),
+    [], [with_libdeflate=auto])
+AC_ARG_VAR([LIBDEFLATE_CFLAGS], [header flags for libdeflate])
+AC_ARG_VAR([LIBDEFLATE_LIBS], [link flags for libdeflate])
+AS_CASE([$with_libdeflate], [auto|yes|no], [], [AC_MSG_ERROR([Expected auto, yes or no for --with-libdeflate])])
+have_libdeflate=no
+AS_IF([test "x$with_libdeflate" != xno], [
+    AS_IF([test -n "$PKG_CONFIG" && "$PKG_CONFIG" --exists libdeflate], [
+        AS_IF([test -z "$LIBDEFLATE_CFLAGS"], [LIBDEFLATE_CFLAGS=`"$PKG_CONFIG" --cflags libdeflate`])
+        AS_IF([test -z "$LIBDEFLATE_LIBS"], [LIBDEFLATE_LIBS=`"$PKG_CONFIG" --libs libdeflate`])
+    ])
+    AS_IF([test -z "$LIBDEFLATE_LIBS"], [LIBDEFLATE_LIBS="-ldeflate"])
+    saved_deflate_CPPFLAGS="$CPPFLAGS"
+    saved_deflate_LIBS="$LIBS"
+    CPPFLAGS="$CPPFLAGS $LIBDEFLATE_CFLAGS"
+    LIBS="$LIBDEFLATE_LIBS $LIBS"
+    AC_MSG_CHECKING([for libdeflate with exact gzip member consumption])
+    AC_LINK_IFELSE([AC_LANG_PROGRAM([[#include <libdeflate.h>]], [[
+        struct libdeflate_decompressor *d = libdeflate_alloc_decompressor();
+        unsigned char in@<:@32@:>@, out@<:@32@:>@;
+        size_t used, produced;
+        if (!d) return 1;
+        (void)libdeflate_gzip_decompress_ex(d, in, sizeof(in), out, sizeof(out), &used, &produced);
+        libdeflate_free_decompressor(d);
+        return 0;
+    ]])], [have_libdeflate=yes])
+    AC_MSG_RESULT([$have_libdeflate])
+    CPPFLAGS="$saved_deflate_CPPFLAGS"
+    LIBS="$saved_deflate_LIBS"
+])
+AS_IF([test "x$have_libdeflate" = xyes], [
+    AC_DEFINE([HAVE_LIBDEFLATE], [1], [Use libdeflate to read complete BGZF members])
+], [
+    AS_IF([test "x$with_libdeflate" = xyes], [AC_MSG_ERROR([Cannot link libdeflate_gzip_decompress_ex with the supplied flags])])
+    LIBDEFLATE_CFLAGS=""
+    LIBDEFLATE_LIBS=""
+])
+AC_SUBST([LIBDEFLATE_CFLAGS])
+AC_SUBST([LIBDEFLATE_LIBS])
+
 # Checks for header files.
 AC_CHECK_HEADERS([arpa/inet.h fcntl.h limits.h netdb.h stdint.h stdlib.h string.h sys/socket.h unistd.h])
 

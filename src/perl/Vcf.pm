@@ -733,10 +733,13 @@ sub next_prepared_hash
                 .scalar @fields." vs ".scalar @$format.": [",join(',',@fields),"] vs [",join(',',@$format),"])\n");
         }
         my %hash;
+        # Preserve the upstream warning location for an extra FORMAT field.
+#line 574
         for (my $ifield=0; $ifield<@fields; $ifield++)
         {
             $hash{$$format[$ifield]} = $fields[$ifield];
         }
+#line 648
         if ($compact_genotypes) {
             my $id = @compact_templates;
             push @compact_templates,\%hash;
@@ -1361,6 +1364,7 @@ sub get_info_field
 
 =cut
 
+#line 1189
 sub get_field
 {
     my ($self,$col,$idx,$delim) = @_;
@@ -1379,6 +1383,7 @@ sub get_field
     }
     return $isep<0 ? substr($col,$prev_isep) : substr($col,$prev_isep,$isep-$prev_isep);
 }
+#line 1290
 
 =head2 get_sample_field
 
@@ -1546,6 +1551,7 @@ sub decode_genotype
             }
             else
             {
+#line 1365
                 if ( $idx>@$alt ) { $self->throw("The genotype index $idx in $gt is out of bounds: ", join(',',@$alt)); }
                 $out .= $idx==0 ? $ref : $$alt[$idx-1];
             }
@@ -1561,6 +1567,7 @@ sub decode_genotype
         }
         else
         {
+#line 1380
             if ( $idx>@$alt ) { $self->throw("The genotype index $idx in $gt out of bounds: ", join(',',@$alt)); }
             $out .= $idx==0 ? $ref : $$alt[$idx-1];
         }
@@ -2113,7 +2120,9 @@ sub parse_alleles
 sub parse_haplotype
 {
     my ($self,$rec,$column) = @_;
+#line 1920
     if ( !exists($$rec{gtypes}{$column}) ) { $self->throw("The column not present: '$column'\n"); }
+#line 2019
     if ( !exists($$rec{gtypes}{$column}{GT}) ) { return (['.'],[],0,1); }
 
     my $gtype = $$rec{gtypes}{$column}{GT};

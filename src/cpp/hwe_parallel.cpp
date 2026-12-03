@@ -53,6 +53,7 @@ bool hwe_parallel::append(const std::vector<char> &row)
  record.offset = current->bytes.size();
  record.size = row.size();
  record.counts_valid = record.statistics_valid = record.output_valid = false;
+ record.filtered_counts_valid = record.nonbiallelic_valid = record.metadata_valid = false;
  current->bytes.insert(current->bytes.end(), row.begin(), row.end());
  return true;
 }
@@ -125,6 +126,7 @@ void hwe_parallel::work()
     // Retry through the original serial path at ordered commit. No worker
     // may print a diagnostic or terminate ahead of an earlier record.
     record.counts_valid = record.statistics_valid = record.output_valid = false;
+    record.filtered_counts_valid = record.nonbiallelic_valid = record.metadata_valid = false;
    }
   }
   {

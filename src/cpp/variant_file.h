@@ -57,6 +57,8 @@ typedef pair<short, short> ld_genotype;
 struct hwe_record_result;
 struct depth_record_result;
 
+enum class stats_output_kind;
+
 class variant_file
 {
 public:
@@ -188,6 +190,11 @@ protected:
 	bool try_get_counted_alleles(entry *e, bool all_genotypes,
 		const hwe_record_result *precomputed, vector<int> &counts, unsigned int &non_missing);
 	// Optional input workers consume part of an output tool's total CPU budget.
+	virtual bool output_stats_ranges(const parameters &, const string &, stats_output_kind,
+		const counted_processor & = counted_processor()) { return false; }
+	virtual bool fold_individual_depth(const parameters &, const string &, bool, vector<double> &, vector<int> &) { return false; }
+	virtual bool fold_individual_missingness(const parameters &, const string &,
+		vector<unsigned int> &, vector<unsigned int> &, vector<unsigned int> &) { return false; }
 	virtual int enable_parallel_input(int, const string &, bool) { return 0; }
 };
 

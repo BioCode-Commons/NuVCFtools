@@ -2,6 +2,8 @@
 #include "config.h"
 #endif
 #include "optional_zlib_ng.h"
+#include <limits>
+#include <new>
 
 #if defined(HAVE_ZLIB_NG) && HAVE_ZLIB_NG
 // Native gzip declarations require this consumer feature macro.
@@ -9,8 +11,6 @@
 #define WITH_GZFILEOP
 #endif
 #include <zlib-ng.h>
-#include <limits>
-#include <new>
 
 struct native_gzip_reader
 {
@@ -60,6 +60,62 @@ int native_gzip_error(native_gzip_reader *reader)
     return error;
 }
 
+const char *native_gzip_version() { return zlibng_version(); }
+
+#else
+
+// The default build has no zlib-ng dependency and takes the original paths.
+native_gzip_reader *native_gzip_open(const char *, unsigned int) { return NULL; }
+void native_gzip_close(native_gzip_reader *) {}
+char *native_gzip_gets(native_gzip_reader *, char *, int) { return NULL; }
+std::int64_t native_gzip_tell(native_gzip_reader *) { return -1; }
+bool native_gzip_eof(native_gzip_reader *) { return false; }
+int native_gzip_error(native_gzip_reader *) { return 0; }
+const char *native_gzip_version() { return NULL; }
+
+#endif
+
+#if defined(HAVE_LIBDEFLATE) && HAVE_LIBDEFLATE
+#include <libdeflate.h>
+
+struct native_gzip_decoder
+{
+    libdeflate_decompressor *handle;
+};
+
+native_gzip_decoder *native_gzip_decoder_open()
+{
+    native_gzip_decoder *decoder = new (std::nothrow) native_gzip_decoder;
+    if (!decoder) return NULL;
+    decoder->handle = libdeflate_alloc_decompressor();
+    if (!decoder->handle) {
+        delete decoder;
+        return NULL;
+    }
+    return decoder;
+}
+
+void native_gzip_decoder_close(native_gzip_decoder *decoder)
+{
+    if (!decoder) return;
+    libdeflate_free_decompressor(decoder->handle);
+    delete decoder;
+}
+
+bool native_gzip_decode(native_gzip_decoder *decoder,
+                        const unsigned char *input, std::size_t input_size,
+                        unsigned char *output, std::size_t capacity,
+                        std::size_t &output_size)
+{
+    output_size = 0;
+    std::size_t consumed = 0;
+    const libdeflate_result result = libdeflate_gzip_decompress_ex(decoder->handle,
+        input, input_size, output, capacity, &consumed, &output_size);
+    // A successful BGZF read covers exactly one CRC-checked gzip member.
+    return result == LIBDEFLATE_SUCCESS && consumed == input_size && output_size <= capacity;
+}
+
+#elif defined(HAVE_ZLIB_NG) && HAVE_ZLIB_NG
 struct native_gzip_decoder
 {
     zng_stream stream;
@@ -107,17 +163,7 @@ bool native_gzip_decode(native_gzip_decoder *decoder,
            stream.total_out <= capacity;
 }
 
-const char *native_gzip_version() { return zlibng_version(); }
-
 #else
-
-// The default build has no zlib-ng dependency and takes the original paths.
-native_gzip_reader *native_gzip_open(const char *, unsigned int) { return NULL; }
-void native_gzip_close(native_gzip_reader *) {}
-char *native_gzip_gets(native_gzip_reader *, char *, int) { return NULL; }
-std::int64_t native_gzip_tell(native_gzip_reader *) { return -1; }
-bool native_gzip_eof(native_gzip_reader *) { return false; }
-int native_gzip_error(native_gzip_reader *) { return 0; }
 native_gzip_decoder *native_gzip_decoder_open() { return NULL; }
 void native_gzip_decoder_close(native_gzip_decoder *) {}
 bool native_gzip_decode(native_gzip_decoder *, const unsigned char *, std::size_t,
@@ -126,6 +172,4 @@ bool native_gzip_decode(native_gzip_decoder *, const unsigned char *, std::size_
     output_size = 0;
     return false;
 }
-const char *native_gzip_version() { return NULL; }
-
 #endif

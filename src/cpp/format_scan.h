@@ -15,9 +15,26 @@ namespace vcf_format_scan
 inline bool integer(const char* begin, const char* end, int& value)
 {
     value = -1;
-    if (begin == end || (end-begin == 1 && *begin == '.')) return true;
+    const std::ptrdiff_t length = end-begin;
+    if (length == 0 || (length == 1 && *begin == '.')) return true;
+
+    // DP and GQ commonly contain one or two decimal digits.
+    if (length == 1) {
+        const unsigned int digit = static_cast<unsigned char>(begin[0])-'0';
+        if (digit > 9) return false;
+        value = static_cast<int>(digit);
+        return true;
+    }
+    if (length == 2) {
+        const unsigned int first = static_cast<unsigned char>(begin[0])-'0';
+        const unsigned int second = static_cast<unsigned char>(begin[1])-'0';
+        if (first > 9 || second > 9) return false;
+        value = static_cast<int>(first*10+second);
+        return true;
+    }
+
     unsigned int number = 0;
-    if (end-begin <= std::numeric_limits<int>::digits10) {
+    if (length <= std::numeric_limits<int>::digits10) {
         for (const char* p = begin; p < end; ++p) {
             const unsigned int digit = static_cast<unsigned char>(*p)-'0';
             if (digit > 9) return false;
@@ -206,6 +223,92 @@ inline bool sample_depth_prefix(const char* sample, const char* row_end,
     // A long preceding field or DP value retains the original bounded scanner.
     return sample_depth_generic(sample, row_end, Index, value, tab);
 }
+
+// Recognize a frequent hom-reference sample with two-digit DP and GQ.
+// The unused AD field only establishes the offsets; DP is read independently.
+inline bool homref_depth_quality(const char* sample, const char* row_end,
+    int depth_index, int& depth, int& quality, const char*& tab)
+{
+    const int prefix = depth_index == 3 ? 6 : 4;
+    if (row_end-sample < prefix+16 || std::memcmp(sample, "0/0:", 4) != 0 ||
+        (depth_index == 3 && std::memcmp(sample+4, ".:", 2) != 0)) return false;
+
+    // In "dd,0:dd:dd:" each digit accepts '0'..'9' and each
+    // punctuation byte must match exactly. The final five lanes are unused.
+    const char* ad = sample+prefix;
+    const __m128i low = _mm_setr_epi8('0','0',',','0',':','0','0',':','0','0',':',0,0,0,0,0);
+    const __m128i range = _mm_setr_epi8(9,9,0,0,0,9,9,0,9,9,0,-1,-1,-1,-1,-1);
+    const __m128i bytes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ad));
+    const __m128i offset = _mm_sub_epi8(bytes, low);
+    const __m128i excess = _mm_subs_epu8(offset, range);
+    if (_mm_movemask_epi8(_mm_cmpeq_epi8(excess, _mm_setzero_si128())) != 0xffff) return false;
+
+    depth = (ad[5]-'0')*10 + (ad[6]-'0');
+    quality = (ad[8]-'0')*10 + (ad[9]-'0');
+    const char* tail = ad+11;
+    if (row_end-tail >= 16) {
+        const __m128i suffix = _mm_loadu_si128(reinterpret_cast<const __m128i*>(tail));
+        const unsigned tabs = _mm_movemask_epi8(_mm_cmpeq_epi8(suffix, _mm_set1_epi8('\t')));
+        if (tabs) { tab = tail+first_delimiter(tabs); return true; }
+        tail += 16;
+    }
+    tab = static_cast<const char*>(std::memchr(tail, '\t', row_end-tail));
+    return true;
+}
+
+struct sample_gt_dp_gq_spans
+{
+    const char *gt_end, *dp_begin, *dp_end;
+    const char *gq_begin, *gq_end, *tab;
+};
+
+// Common layouts: GT:AD:DP:GQ or GT:AB:AD:DP:GQ, with optional tails.
+// Locate boundaries only; the caller retains all existing value validation.
+template<unsigned DepthIndex>
+inline bool sample_gt_dp_gq_prefix(const char* sample, const char* row_end,
+    sample_gt_dp_gq_spans& spans)
+{
+    static_assert(DepthIndex == 2 || DepthIndex == 3, "Unsupported DP/GQ prefix");
+    const size_t remaining = row_end-sample;
+    if (remaining < 16) return false;
+
+    unsigned tabs;
+    unsigned delimiters = sample_delimiters(sample, tabs);
+    for (unsigned width=16; ; width=32) {
+        unsigned within_sample = delimiters;
+        const char* boundary = NULL;
+        if (tabs) {
+            const unsigned first_tab = tabs & (0u-tabs);
+            within_sample &= first_tab | (first_tab-1);
+            boundary = sample+first_delimiter(tabs);
+        }
+
+        // Retain the delimiter before DP, after DP, and after GQ.
+        // Clearing a zero mask is safe; ctz is used only after all exist.
+        unsigned before_dp = within_sample & (within_sample-1);
+        if (DepthIndex == 3) before_dp &= before_dp-1;
+        const unsigned after_dp = before_dp & (before_dp-1);
+        const unsigned after_gq = after_dp & (after_dp-1);
+        if (after_gq) {
+            spans.gt_end = sample+first_delimiter(within_sample);
+            spans.dp_begin = sample+first_delimiter(before_dp)+1;
+            spans.dp_end = sample+first_delimiter(after_dp);
+            spans.gq_begin = spans.dp_end+1;
+            spans.gq_end = sample+first_delimiter(after_gq);
+            const char* tail = spans.gq_end;
+            if (*tail == ':') ++tail;
+            spans.tab = vcf_format_scan::sample_tab(tail, row_end, boundary);
+            return true;
+        }
+        // A TAB ends this sample even if a loaded word contains the next one.
+        // Missing fields and longer prefixes keep the existing generic path.
+        if (boundary || width == 32 || remaining < 32) return false;
+        unsigned next_tabs;
+        delimiters |= sample_delimiters(sample+16, next_tabs) << 16;
+        tabs |= next_tabs << 16;
+    }
+}
+
 #endif
 
 inline bool sample_depth(const char* sample, const char* row_end,
